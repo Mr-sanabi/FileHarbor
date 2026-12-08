@@ -1,0 +1,176 @@
+"""SQLite storage for FileHarbor's virtual catalog.
+
+Each write function commits one complete operation or rolls it back on failure.
+Use the returned connection through these functions, without opening an outer
+transaction. The caller must close the connection when finished.
+
+Only metadata is stored: this module never opens, moves, or deletes source files.
+Paths must be supplied consistently by the future scanner; uniqueness currently
+uses the exact path text, not filesystem identity or file contents.
+"""
+
+from os import fspath
+import sqlite3
+
+
+def open_database(database_path):
+    """Open a database and create the initial schema if necessary.
+
+    A new database starts with a clean exit status. Opening an existing database
+    preserves its previous status; begin_session reads and changes that status.
+    The parent directory must already exist.
+    """
+    connection = sqlite3.connect(database_path, isolation_level="DEFERRED")
+    connection.row_factory = sqlite3.Row
+
+    try:
+        with connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS files (
+                    id INTEGER PRIMARY KEY,
+                    path TEXT NOT NULL UNIQUE CHECK(length(path) > 0),
+                    category TEXT NOT NULL CHECK(length(category) > 0),
+                    size_bytes INTEGER NOT NULL
+                        CHECK(typeof(size_bytes) = 'integer' AND size_bytes >= 0),
+                    modified_at REAL NOT NULL
+                        CHECK(typeof(modified_at) IN ('integer', 'real')),
+                    in_quarantine INTEGER NOT NULL DEFAULT 0
+                        CHECK(in_quarantine IN (0, 1))
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_state (
+                    id INTEGER PRIMARY KEY CHECK(id = 1),
+                    clean_shutdown INTEGER NOT NULL
+                        CHECK(clean_shutdown IN (0, 1))
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO app_state (id, clean_shutdown) VALUES (1, 1)
+                ON CONFLICT(id) DO NOTHING
+                """
+            )
+    except Exception:
+        connection.close()
+        raise
+
+    return connection
+
+
+def begin_session(connection):
+    """Mark this run incomplete; return True if the previous run was unclean.
+
+    Call once before starting application work. This detects a recovery need;
+    it does not reconstruct scan progress or restore an interface.
+    """
+    with connection:
+        previous = connection.execute(
+            "SELECT clean_shutdown FROM app_state WHERE id = 1"
+        ).fetchone()
+        connection.execute("UPDATE app_state SET clean_shutdown = 0 WHERE id = 1")
+    return not bool(previous["clean_shutdown"])
+
+
+def _file_values(files):
+    for file in files:
+        path = fspath(file["path"])
+        if not isinstance(path, str):
+            raise TypeError("File paths must be text, not bytes.")
+        yield path, file["category"], file["size_bytes"], file["modified_at"]
+
+
+def save_files(connection, files):
+    """Save one batch of file dictionaries in a single transaction.
+
+    Required keys: path, category, size_bytes, modified_at. Paths may be strings
+    or Path objects. Repeated paths update metadata, preserving the existing id
+    and quarantine mark. A failed batch leaves previously committed data intact.
+    """
+    with connection:
+        connection.executemany(
+            """
+            INSERT INTO files (path, category, size_bytes, modified_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                category = excluded.category,
+                size_bytes = excluded.size_bytes,
+                modified_at = excluded.modified_at
+            """,
+            _file_values(files),
+        )
+
+
+def set_quarantine(connection, file_ids, quarantined=True):
+    """Mark or unmark a selection, committing once for the complete selection.
+
+    Unknown ids are ignored. No source file is moved or removed.
+    """
+    values = ((int(quarantined), file_id) for file_id in file_ids)
+    with connection:
+        connection.executemany(
+            "UPDATE files SET in_quarantine = ? WHERE id = ?", values
+        )
+
+
+def _file_filter(category, quarantine_only):
+    conditions = []
+    parameters = []
+    if category is not None:
+        conditions.append("category = ?")
+        parameters.append(category)
+    if quarantine_only:
+        conditions.append("in_quarantine = 1")
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+    return where, parameters
+
+
+def get_files(
+    connection,
+    *,
+    category=None,
+    quarantine_only=False,
+    sort_by="path",
+    descending=False,
+):
+    """Return file dictionaries, optionally filtered and sorted.
+
+    Sorting accepts path, category, size_bytes, or modified_at. Equal sort values
+    use id order so repeated reads are predictable.
+    """
+    if sort_by not in ("path", "category", "size_bytes", "modified_at"):
+        raise ValueError(f"Unsupported sort field: {sort_by}")
+    where, parameters = _file_filter(category, quarantine_only)
+    direction = "DESC" if descending else "ASC"
+    # Only the checked column and fixed direction enter the SQL text.
+    query = (
+        "SELECT id, path, category, size_bytes, modified_at, in_quarantine "
+        f"FROM files{where} ORDER BY {sort_by} {direction}, id ASC"
+    )
+    return [dict(row) for row in connection.execute(query, parameters)]
+
+
+def get_summary(connection, *, category=None, quarantine_only=False):
+    """Return file_count and total_bytes, including zeros for an empty selection."""
+    where, parameters = _file_filter(category, quarantine_only)
+    row = connection.execute(
+        "SELECT COUNT(*) AS file_count, "
+        f"COALESCE(SUM(size_bytes), 0) AS total_bytes FROM files{where}",
+        parameters,
+    ).fetchone()
+    return dict(row)
+
+
+def finish_session(connection):
+    """Keep quarantined records and mark a normal exit in one transaction.
+
+    Call only after application work has stopped. If cleanup fails, the clean
+    flag is not committed. Closing a connection alone does not mark a clean exit.
+    """
+    with connection:
+        connection.execute("DELETE FROM files WHERE in_quarantine = 0")
+        connection.execute("UPDATE app_state SET clean_shutdown = 1 WHERE id = 1")

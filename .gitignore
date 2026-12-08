@@ -12,6 +12,7 @@ venv/
 .ruff_cache/
 .coverage
 htmlcov/
+/.storage-test-*/
 build/
 dist/
 *.egg-info/

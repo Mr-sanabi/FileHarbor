@@ -4,7 +4,7 @@ Working codename for a Windows application that helps find and review unwanted f
 
 ## Project status
 
-The application is being designed. This repository currently contains its GitHub setup files; scanning, storage, and the interface have not been implemented yet.
+The first application component is a SQLite storage layer for the virtual catalog and quarantine. Scanning, the interface, and Recycle Bin integration are not implemented yet.
 
 ## Planned behavior
 
@@ -16,6 +16,36 @@ The application is being designed. This repository currently contains its GitHub
 - Store catalog metadata and quarantine state in SQLite.
 
 Crash recovery is a requirement whose implementation is still being designed.
+
+## Storage layer
+
+`storage.py` uses Python's standard-library `sqlite3` module. It stores file metadata, not file contents, and never opens, moves, or deletes source files.
+
+The database contains a `files` table and a singleton `app_state` row for the clean-exit status. Each file has an id, path, category, byte size, last modification timestamp, and quarantine mark. Paths are matched by exact text; the future scanner must supply consistent paths.
+
+| Function | Responsibility |
+| --- | --- |
+| `open_database(path)` | Open the database and create the initial schema. The parent directory must exist. |
+| `begin_session(connection)` | Read the prior exit status, mark this run incomplete, and return whether recovery is needed. |
+| `save_files(connection, records)` | Save a batch in one transaction; repeated paths update metadata while preserving ids and quarantine marks. |
+| `get_files(connection, ...)` | Return dictionaries, optionally filtered by category/quarantine and sorted by path, category, size, or date. |
+| `get_summary(connection, ...)` | Return the selected file count and total size in bytes. |
+| `set_quarantine(connection, ids, quarantined=True)` | Mark or unmark a selection in one transaction. Unknown ids are ignored. |
+| `finish_session(connection)` | Remove non-quarantined database records and mark a normal exit in one transaction. |
+
+Each write function commits its own operation or rolls it back on failure. Use these functions without an outer transaction. The caller must close the connection; `finish_session` does not close it. Call `begin_session` once before work and `finish_session` only after all application work has stopped.
+
+Closing without `finish_session` preserves committed catalog records and leaves the incomplete-run marker. This detects an unclean exit; reconstructing a scan, unsaved work, and the prior UI state is not implemented. A failed batch is rolled back completely.
+
+### Run the checks
+
+Use Python 3.11 or newer with SQLite support:
+
+```powershell
+python -m unittest -v test_storage
+```
+
+If Python is not on PATH, use the full interpreter path instead of `python`. The checks use synthetic file metadata and temporary databases inside the project directory. They cover batch persistence and rollback, same-name files at different paths, rescans, quarantine operations, summaries, sorting, and exit-state behavior.
 
 ## Create the private GitHub repository
 
