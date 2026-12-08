@@ -2,7 +2,7 @@
 
 ## Status
 
-The desktop stack below is selected. The SQLite storage layer is implemented; the scanner, frontend, desktop host, and bridge are not implemented yet.
+The first working demo implements the selected stack: a metadata scanner, SQLite storage, Python application operations, a pywebview host, and a separate Svelte/TypeScript/Tailwind frontend. Recycle Bin integration and complete crash-time recovery remain future work.
 
 ## Selected stack
 
@@ -36,7 +36,18 @@ Svelte interface
     -> SQLite
 ```
 
-The adapter and bridge are a proposed implementation of the separation requirement; their API and file layout still need to be agreed. A future host such as Tauri would require its own integration and Python startup/packaging strategy. Frontend reuse does not make the entire host replacement automatic.
+The adapter lives in `frontend/src/lib/api.ts`; shared frontend data types live in `types.ts`. `main.py` exposes a thin `DesktopApi` with `get_snapshot`, `start_scan`, `stop_scan`, and `set_quarantine`. `application.py` owns application behavior without importing pywebview. A future host such as Tauri would require its own adapter and Python startup/packaging strategy. Frontend reuse does not make the entire host replacement automatic.
+
+## Demo implementation
+
+- `scanner.py`: iterative, cancellable metadata traversal and extension-based categorization. It skips configured directories, inaccessible paths, symlinks, and junctions. No source-file contents are read.
+- `application.py`: one background discovery worker, batch writes of up to 250 records (also flushed after approximately 0.3 seconds when records arrive), selection operations, and session lifecycle. Short database operations are serialized with a lock, and each connection is created and used in its owning thread.
+- `main.py`: creates the desktop window and exposes four application operations through the native pywebview bridge. Static frontend assets are served by pywebview's local server, rooted at the built frontend directory.
+- `frontend/src/App.svelte`: category navigation, summaries, distribution chart, file table, selection, quarantine, and pagination. While scanning, the frontend requests a snapshot approximately every 650 ms. At most 200 file rows are returned for a page.
+- `frontend/src/lib/api.ts`: waits for bridge readiness and hides all direct pywebview access from interface components.
+- `frontend/src/style.css`: restrained dark visual system, responsive layout, and reduced-motion support. Tailwind supplies styling utilities. No shadcn dependency is needed for the current controls.
+
+The application waits for an explicit scan action. Native integration tests override roots to generated fixtures inside the project, without scanning other computer directories.
 
 ## Existing storage
 
@@ -48,11 +59,11 @@ Quarantine is a virtual candidate list. After review, actual deletion should use
 
 Use Linear and Raycast as broad visual references: minimal layouts, careful typography and spacing, concise components, and restrained smooth interactions. A specific layout, palette, font selection, and component library are not finalized.
 
-## Next design work
+## Remaining work
 
-- Agree the first working demo scope and the small frontend/Python API it needs.
-- Define file-discovery batching and progress delivery while keeping the window responsive.
-- Respect SQLite connection thread ownership when connecting it to pywebview's threaded API calls.
+- Implement reviewed deletion to the Windows Recycle Bin.
+- Design full crash-time restoration beyond retaining committed metadata and the incomplete-run marker.
+- Consider durable scan progress, external file changes, and canonical filesystem identity where exact path text is insufficient.
 - Keep detailed access-control investigation and studying TreeSize deferred until after the first working demo.
 
 ## References

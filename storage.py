@@ -136,6 +136,8 @@ def get_files(
     quarantine_only=False,
     sort_by="path",
     descending=False,
+    limit=None,
+    offset=0,
 ):
     """Return file dictionaries, optionally filtered and sorted.
 
@@ -144,6 +146,12 @@ def get_files(
     """
     if sort_by not in ("path", "category", "size_bytes", "modified_at"):
         raise ValueError(f"Unsupported sort field: {sort_by}")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("Limit must be a positive integer.")
+    if type(offset) is not int or offset < 0:
+        raise ValueError("Offset must be a nonnegative integer.")
+    if limit is None and offset:
+        raise ValueError("Offset requires a limit.")
     where, parameters = _file_filter(category, quarantine_only)
     direction = "DESC" if descending else "ASC"
     # Only the checked column and fixed direction enter the SQL text.
@@ -151,6 +159,9 @@ def get_files(
         "SELECT id, path, category, size_bytes, modified_at, in_quarantine "
         f"FROM files{where} ORDER BY {sort_by} {direction}, id ASC"
     )
+    if limit is not None:
+        query += " LIMIT ? OFFSET ?"
+        parameters.extend((limit, offset))
     return [dict(row) for row in connection.execute(query, parameters)]
 
 
@@ -174,3 +185,18 @@ def finish_session(connection):
     with connection:
         connection.execute("DELETE FROM files WHERE in_quarantine = 0")
         connection.execute("UPDATE app_state SET clean_shutdown = 1 WHERE id = 1")
+
+
+def clear_catalog(connection):
+    """Discard old scan records while preserving quarantine and session status."""
+    with connection:
+        connection.execute("DELETE FROM files WHERE in_quarantine = 0")
+
+
+def get_categories(connection):
+    """Return counts and byte totals grouped by category."""
+    rows = connection.execute(
+        "SELECT category, COUNT(*) AS file_count, SUM(size_bytes) AS total_bytes "
+        "FROM files GROUP BY category ORDER BY total_bytes DESC, category ASC"
+    )
+    return [dict(row) for row in rows]

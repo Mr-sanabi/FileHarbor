@@ -4,7 +4,64 @@ Working codename for a Windows application that helps find and review unwanted f
 
 ## Project status
 
-The first application component is a SQLite storage layer for the virtual catalog and quarantine. Scanning, the interface, and Recycle Bin integration are not implemented yet.
+The first working desktop demo connects a real file scanner, SQLite storage, and a Svelte interface inside pywebview. It supports live category counts and sizes, a file-type distribution chart, sorting, paginated file lists, and adding/removing quarantine marks.
+
+Quarantine is a review list: source files are never moved, opened, or deleted by this demo. Sending files to the Recycle Bin and complete crash-time recovery are future work.
+
+## Run the demo
+
+Requirements: Windows, Python 3.11+ with SQLite support, Node.js 24 LTS (used for this build), and the Microsoft Edge WebView2 Runtime. pywebview uses the installed WebView2 runtime.
+
+From the project directory, create the Python environment once (replace `python` with your interpreter path if needed):
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Set-Location frontend
+npm ci
+npm run build
+Set-Location ..
+```
+
+Start the application:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start-demo.ps1
+```
+
+The dependencies and frontend build are already prepared in the current development checkout. A fresh clone needs the setup commands above. Python dependency versions are listed in `requirements.txt`; the frontend has a committed npm lockfile. TypeScript 6.0.3 is pinned for compatibility with the current Svelte checker.
+
+### First session
+
+1. Click **Scan computer**. Discovery runs only after this action, across fixed and removable local Windows drives. Network drives are excluded.
+2. Watch categories, total counts, sizes, and the distribution chart fill as metadata is indexed.
+3. Choose a category, then sort by size or modification date. Lists are paginated in groups of 200.
+4. Select rows and choose **Add to quarantine**. One selection is saved as one operation.
+5. Open **Quarantine** to review the selection and remove marks if needed.
+
+**Stop scan** cancels discovery while retaining the records found so far for the current session. Closing the window stops the worker before normal-exit cleanup. After a normal exit, only quarantined records are retained; after an unexpected exit, committed catalog records are available and a recovery notice is shown. Automatic continuation of a previously interrupted scan, restoration of the previous UI selection, and recovery of uncommitted batches are not implemented.
+
+The demo skips inaccessible paths and reports their count. Initial exclusions are the current Windows, Program Files, Program Files (x86), ProgramData, and current user's AppData directories; each drive's Recycle Bin, System Volume Information, and Recovery directories; and this project's runtime/cache/database folders. Symlinks and Windows junctions are not followed. No file extensions are excluded. Changing exclusion settings through the UI is deferred.
+
+For a limited development scan, use a CLI override (there is no directory picker in the demo):
+
+```powershell
+.\start-demo.ps1 -ScanRoot 'D:\Desktop organizer'
+```
+
+To rebuild after frontend changes, run `npm run build` in `frontend/`. `npm run dev` also allows frontend development in a browser; Python operations need the desktop bridge. Browser mode shows an explanatory message rather than synthetic catalog data.
+
+### Verify the demo
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest -v
+Set-Location frontend
+npm run build
+Set-Location ..
+.\.venv\Scripts\python.exe tools\smoke_desktop.py
+```
+
+The 23 unit tests use temporary data inside this project. The Windows desktop smoke check opens a real test window, scans generated fixtures, exercises the Svelte/Python bridge, filtering, sorting, quarantine addition/removal, compact layout, and clean shutdown, then closes itself. Fixture presence and sizes are checked; a separate scanner test verifies metadata discovery does not open file contents. Screenshots and results are saved under the ignored `.cache/` directory.
 
 ## Planned behavior
 
@@ -34,10 +91,12 @@ The database contains a `files` table and a singleton `app_state` row for the cl
 | `open_database(path)` | Open the database and create the initial schema. The parent directory must exist. |
 | `begin_session(connection)` | Read the prior exit status, mark this run incomplete, and return whether recovery is needed. |
 | `save_files(connection, records)` | Save a batch in one transaction; repeated paths update metadata while preserving ids and quarantine marks. |
-| `get_files(connection, ...)` | Return dictionaries, optionally filtered by category/quarantine and sorted by path, category, size, or date. |
+| `get_files(connection, ...)` | Return dictionaries, optionally filtered, sorted, and paginated with a limit and offset. |
 | `get_summary(connection, ...)` | Return the selected file count and total size in bytes. |
 | `set_quarantine(connection, ids, quarantined=True)` | Mark or unmark a selection in one transaction. Unknown ids are ignored. |
 | `finish_session(connection)` | Remove non-quarantined database records and mark a normal exit in one transaction. |
+| `clear_catalog(connection)` | Discard old scan records while preserving quarantine and the current incomplete-run marker. |
+| `get_categories(connection)` | Return category counts and total sizes. |
 
 Each write function commits its own operation or rolls it back on failure. Use these functions without an outer transaction. The caller must close the connection; `finish_session` does not close it. Call `begin_session` once before work and `finish_session` only after all application work has stopped.
 

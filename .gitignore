@@ -13,6 +13,11 @@ venv/
 .coverage
 htmlcov/
 /.storage-test-*/
+/.demo-test-*/
+/.cache/
+node_modules/
+frontend/dist/
+frontend/.svelte-check/
 build/
 dist/
 *.egg-info/

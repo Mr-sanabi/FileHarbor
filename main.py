@@ -1,0 +1,61 @@
+"""FileHarbor desktop launcher. Build frontend/ before launching."""
+
+import argparse
+from pathlib import Path
+
+from application import Application
+from scanner import default_exclusions, local_roots
+
+
+ROOT = Path(__file__).resolve().parent
+
+
+class DesktopApi:
+    """Thin host-specific surface; application code never imports pywebview."""
+
+    def __init__(self, application):
+        self._application = application
+
+    def get_snapshot(self, options=None):
+        return self._application.get_snapshot(options)
+
+    def start_scan(self):
+        return self._application.start_scan()
+
+    def stop_scan(self):
+        return self._application.stop_scan()
+
+    def set_quarantine(self, file_ids, quarantined):
+        return self._application.set_quarantine(file_ids, quarantined)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="FileHarbor desktop demo")
+    parser.add_argument("--scan-root", action="append", type=Path, help="Override scan roots for local development/testing; repeat for multiple roots.")
+    parser.add_argument("--database", type=Path, default=ROOT / "data" / "catalog.sqlite3")
+    parser.add_argument("--debug", action="store_true", help="Enable webview developer tools.")
+    args = parser.parse_args()
+    entrypoint = ROOT / "frontend" / "dist" / "index.html"
+    if not entrypoint.is_file():
+        parser.error("Frontend is not built. Run npm install and npm run build inside frontend/.")
+    import webview
+
+    roots = args.scan_root if args.scan_root else local_roots()
+    application = Application(args.database, roots, default_exclusions(roots, ROOT))
+    try:
+        window = webview.create_window(
+            "FileHarbor", str(entrypoint), js_api=DesktopApi(application),
+            width=1320, height=860, min_size=(960, 640), background_color="#111315",
+        )
+        window.events.closing += application.close
+        webview.start(gui="edgechromium", http_server=True, debug=args.debug,
+                      private_mode=True, storage_path=str(ROOT / ".cache" / "webview"))
+    except BaseException:
+        application.abort()
+        raise
+    else:
+        application.close()
+
+
+if __name__ == "__main__":
+    main()
