@@ -17,6 +17,12 @@ The first application component is a SQLite storage layer for the virtual catalo
 
 Crash recovery is a requirement whose implementation is still being designed.
 
+## Desktop stack
+
+The selected stack is Python + pywebview for the desktop host and application logic, Svelte + TypeScript for the frontend, and Tailwind CSS for styling. shadcn-svelte may be added when needed. Frontend and Python logic will remain separate, with shell-specific communication isolated for future host changes.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the selected responsibilities, visual direction, current implementation status, and open design work.
+
 ## Storage layer
 
 `storage.py` uses Python's standard-library `sqlite3` module. It stores file metadata, not file contents, and never opens, moves, or deletes source files.
