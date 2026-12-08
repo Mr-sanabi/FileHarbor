@@ -22,11 +22,14 @@ class DesktopApi:
     def start_scan(self):
         return self._application.start_scan()
 
+    def get_status(self):
+        return self._application.get_status()
+
     def stop_scan(self):
         return self._application.stop_scan()
 
-    def set_quarantine(self, file_ids, quarantined):
-        return self._application.set_quarantine(file_ids, quarantined)
+    def set_quarantine(self, file_ids, quarantined, expected_paths=None):
+        return self._application.set_quarantine(file_ids, quarantined, expected_paths)
 
 
 def main():

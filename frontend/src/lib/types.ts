@@ -1,5 +1,13 @@
 export type Category =
-  'archives' | 'documents' | 'images' | 'video' | 'audio' | 'installers' | 'code' | 'other';
+  | 'games'
+  | 'archives'
+  | 'documents'
+  | 'images'
+  | 'video'
+  | 'audio'
+  | 'installers'
+  | 'code'
+  | 'other';
 export type View = 'catalog' | 'quarantine';
 export type SortField = 'path' | 'category' | 'size_bytes' | 'modified_at';
 
@@ -10,6 +18,11 @@ export interface FileRecord {
   size_bytes: number;
   modified_at: number;
   in_quarantine: number;
+  entry_kind: 'file' | 'installation';
+  display_name: string;
+  source: string;
+  contained_files: number;
+  measurement_complete: number;
 }
 
 export interface Summary {
@@ -27,6 +40,8 @@ export interface CatalogOptions {
   page: number;
 }
 export interface Snapshot {
+  revision: number;
+  cleared_component_marks: number;
   files: FileRecord[];
   overall: Summary;
   quarantine: Summary;
@@ -39,6 +54,7 @@ export interface Snapshot {
     discovered: number;
     skipped: number;
     error: string | null;
+    current_item?: string | null;
   };
   roots: string[];
   recovered: boolean;
@@ -46,12 +62,18 @@ export interface Snapshot {
 
 export interface DesktopBridge {
   get_snapshot(options: CatalogOptions): Promise<Snapshot>;
+  get_status(): Promise<Pick<Snapshot, 'revision' | 'scan'>>;
   start_scan(): Promise<{ started: boolean }>;
   stop_scan(): Promise<{ stopping: boolean }>;
-  set_quarantine(ids: number[], quarantined: boolean): Promise<{ saved: boolean }>;
+  set_quarantine(
+    ids: number[],
+    quarantined: boolean,
+    expected_paths: Record<string, string>,
+  ): Promise<{ saved: boolean }>;
 }
 
 export const categories: { id: Category; label: string; color: string; icon: string }[] = [
+  { id: 'games', label: 'Games', color: '#b0c9a1', icon: 'game' },
   { id: 'archives', label: 'Archives', color: '#b7a4ec', icon: 'archive' },
   { id: 'documents', label: 'Documents', color: '#8faee2', icon: 'document' },
   { id: 'images', label: 'Images', color: '#d3a27c', icon: 'image' },
@@ -62,11 +84,18 @@ export const categories: { id: Category; label: string; color: string; icon: str
   { id: 'other', label: 'Other files', color: '#89929d', icon: 'file' },
 ];
 
+const integerFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+const decimalFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
+
 export function formatBytes(bytes: number): string {
   if (!bytes) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
   const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  return `${(bytes / 1024 ** index).toLocaleString('en-US', { maximumFractionDigits: index === 0 ? 0 : 1 })} ${units[index]}`;
+  return `${(index === 0 ? integerFormat : decimalFormat).format(bytes / 1024 ** index)} ${units[index]}`;
+}
+
+export function displayName(file: FileRecord): string {
+  return file.display_name || fileName(file.path);
 }
 
 export function fileName(path: string): string {

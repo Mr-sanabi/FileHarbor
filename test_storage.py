@@ -192,6 +192,23 @@ class StorageTests(unittest.TestCase):
             {"file_count": 0, "total_bytes": 0},
         )
 
+    def test_additive_schema_migration_preserves_existing_quarantine(self):
+        legacy = Path(self.directory.name) / "legacy.sqlite3"
+        connection = sqlite3.connect(legacy)
+        connection.execute("CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT UNIQUE, category TEXT, size_bytes INTEGER, modified_at REAL, in_quarantine INTEGER DEFAULT 0)")
+        connection.execute("INSERT INTO files VALUES (1, 'D:/keep.zip', 'archives', 123, 1.0, 1)")
+        connection.commit()
+        connection.close()
+        connection = storage.open_database(legacy)
+        try:
+            files = storage.get_files(connection)
+            self.assertEqual(files[0]["id"], 1)
+            self.assertEqual(files[0]["in_quarantine"], 1)
+            self.assertEqual(files[0]["entry_kind"], "file")
+            self.assertEqual(files[0]["contained_files"], 1)
+        finally:
+            connection.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,11 +1,13 @@
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
 
 from application import Application, PAGE_SIZE
 import storage
+from test_installations import steam_fixture, epic_fixture
 
 
 class ApplicationTests(unittest.TestCase):
@@ -128,6 +130,126 @@ class ApplicationTests(unittest.TestCase):
         self.application = Application(self.database, [self.files])
         self.assertFalse(self.application.get_snapshot()["recovered"])
         self.assertEqual(self.application.get_snapshot()["overall"]["file_count"], 0)
+
+    def test_game_components_become_whole_items_without_promoting_old_marks(self):
+        game = steam_fixture(self.files / "SteamLibrary")
+        loose = self.files / "personal.zip"
+        loose.write_bytes(b"data")
+        connection = storage.connect_database(self.database)
+        try:
+            storage.save_files(connection, [
+                {"path": str(game / "assets.zip"), "category": "archives", "size_bytes": 3, "modified_at": 1.0},
+                {"path": str(loose), "category": "archives", "size_bytes": 4, "modified_at": 1.0},
+            ])
+            storage.set_quarantine(connection, [item["id"] for item in storage.get_files(connection)])
+        finally:
+            connection.close()
+        snapshot = self.scan()
+        self.assertEqual(snapshot["overall"], {"file_count": 2, "total_bytes": 13})
+        games = self.application.get_snapshot({"category": "games"})["files"]
+        self.assertEqual(len(games), 1)
+        self.assertEqual(games[0]["display_name"], "A Steam Game")
+        self.assertEqual(games[0]["contained_files"], 2)
+        self.assertEqual(games[0]["in_quarantine"], 0)
+        self.assertEqual(snapshot["cleared_component_marks"], 1)
+        self.assertEqual(snapshot["quarantine"]["file_count"], 1)
+        self.application.set_quarantine([games[0]["id"]], True)
+        snapshot = self.scan()
+        self.assertEqual(snapshot["quarantine"]["file_count"], 2)
+        self.assertEqual(snapshot["cleared_component_marks"], 0)
+        self.assertTrue((game / "assets.zip").is_file())
+
+    def test_epic_game_is_one_item_not_its_archives(self):
+        game = self.files / "EpicGames/Example"
+        manifests = self.files / "Epic/EpicGamesLauncher/Data/Manifests"
+        epic_fixture(manifests, game)
+        (game / "package.zip").write_bytes(b"12345")
+        (game / "assets.bin").write_bytes(b"12")
+        snapshot = self.scan()
+        self.assertEqual(snapshot["overall"], {"file_count": 1, "total_bytes": 7})
+        self.assertEqual(snapshot["files"][0]["source"], "Epic Games")
+        self.assertEqual(snapshot["files"][0]["contained_files"], 2)
+
+    def test_progress_check_does_not_query_the_database(self):
+        with patch("application.storage.connect_database", side_effect=AssertionError("No SQL for progress")):
+            status = self.application.get_status()
+        self.assertEqual(status["revision"], 0)
+        self.assertEqual(status["scan"]["phase"], "idle")
+
+    def test_loose_files_are_published_before_slow_game_measurement(self):
+        steam_fixture(self.files / "SteamLibrary")
+        (self.files / "personal.txt").write_bytes(b"abc")
+        entered = threading.Event()
+        release = threading.Event()
+        import installations
+        original = installations.measure_game
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("Test game barrier timed out")
+            return original(*args, **kwargs)
+
+        with patch("application.installations.measure_game", side_effect=delayed):
+            self.application.start_scan()
+            try:
+                self.assertTrue(entered.wait(2))
+                snapshot = self.application.get_snapshot()
+                self.assertEqual(snapshot["overall"]["file_count"], 1)
+                self.assertEqual(Path(snapshot["files"][0]["path"]).name, "personal.txt")
+            finally:
+                release.set()
+                self.application._worker.join(5)
+
+    def test_stale_selection_cannot_mark_an_item_with_a_reused_id(self):
+        connection = storage.connect_database(self.database)
+        try:
+            storage.save_files(connection, [{"path": "D:/old.zip", "category": "archives", "size_bytes": 1, "modified_at": 1.0}])
+            old_id = storage.get_files(connection)[0]["id"]
+            storage.clear_catalog(connection)
+            storage.save_files(connection, [{"path": "D:/new.zip", "category": "archives", "size_bytes": 1, "modified_at": 1.0}])
+            self.assertEqual(storage.get_files(connection)[0]["id"], old_id)
+        finally:
+            connection.close()
+        with self.assertRaisesRegex(ValueError, "selected items changed"):
+            self.application.set_quarantine([old_id], True, {str(old_id): "D:/old.zip"})
+        self.assertEqual(self.application.get_snapshot()["quarantine"]["file_count"], 0)
+
+    def test_slow_catalog_query_does_not_hold_progress_lock(self):
+        entered = threading.Event()
+        release = threading.Event()
+        progress_done = threading.Event()
+        failures = []
+        original = storage.get_files
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("Test query barrier timed out")
+            return original(*args, **kwargs)
+
+        def read_snapshot():
+            try:
+                self.application.get_snapshot()
+            except Exception as error:
+                failures.append(error)
+
+        def read_progress():
+            self.application.get_status()
+            progress_done.set()
+
+        with patch("application.storage.get_files", side_effect=delayed):
+            reader = threading.Thread(target=read_snapshot)
+            reader.start()
+            self.assertTrue(entered.wait(2))
+            progress_reader = threading.Thread(target=read_progress)
+            progress_reader.start()
+            unblocked = progress_done.wait(1)
+            release.set()
+            reader.join(5)
+            progress_reader.join(5)
+        self.assertTrue(unblocked, "Progress was blocked behind a catalog read")
+        self.assertEqual(failures, [])
 
 
 if __name__ == "__main__":

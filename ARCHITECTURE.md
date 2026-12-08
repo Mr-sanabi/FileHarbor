@@ -36,14 +36,15 @@ Svelte interface
     -> SQLite
 ```
 
-The adapter lives in `frontend/src/lib/api.ts`; shared frontend data types live in `types.ts`. `main.py` exposes a thin `DesktopApi` with `get_snapshot`, `start_scan`, `stop_scan`, and `set_quarantine`. `application.py` owns application behavior without importing pywebview. A future host such as Tauri would require its own adapter and Python startup/packaging strategy. Frontend reuse does not make the entire host replacement automatic.
+The adapter lives in `frontend/src/lib/api.ts`; shared frontend data types live in `types.ts`. `main.py` exposes a thin `DesktopApi` with `get_snapshot`, `get_status`, `start_scan`, `stop_scan`, and `set_quarantine`. `application.py` owns application behavior without importing pywebview. A future host such as Tauri would require its own adapter and Python startup/packaging strategy. Frontend reuse does not make the entire host replacement automatic.
 
 ## Demo implementation
 
 - `scanner.py`: iterative, cancellable metadata traversal and extension-based categorization. It skips configured directories, inaccessible paths, symlinks, and junctions. No source-file contents are read.
-- `application.py`: one background discovery worker, batch writes of up to 250 records (also flushed after approximately 0.3 seconds when records arrive), selection operations, and session lifecycle. Short database operations are serialized with a lock, and each connection is created and used in its owning thread.
-- `main.py`: creates the desktop window and exposes four application operations through the native pywebview bridge. Static frontend assets are served by pywebview's local server, rooted at the built frontend directory.
-- `frontend/src/App.svelte`: category navigation, summaries, distribution chart, file table, selection, quarantine, and pagination. While scanning, the frontend requests a snapshot approximately every 650 ms. At most 200 file rows are returned for a page.
+- `installations.py`: read-only Steam/Epic metadata recognition and whole-installation aggregation. The catalog contains one item per recognized installation, not its individual components. Only launcher metadata is read as text; game files are measured without opening contents.
+- `application.py`: one background discovery worker, batches up to 1,000 records (also flushed after approximately 0.3 seconds when records arrive), selection operations, and lifecycle. Writes use a short Python lock; page reads use separate SQLite transactions without holding that lock. Each connection stays in its owning thread. Loose-file batches are published before measuring a large game.
+- `main.py`: creates the desktop window and exposes five application operations through the native pywebview bridge. Static assets are served by pywebview's local server, rooted at the built frontend directory.
+- `frontend/src/App.svelte`: categories, summaries, chart, item table, selection, quarantine and pagination. Every 650 ms while scanning it checks lightweight progress/revision, fetching a page only if data changed. At most 200 items are returned. Navigation/sort reset scroll after rendering; background updates preserve it. Selections retain identity through both id and path.
 - `frontend/src/lib/api.ts`: waits for bridge readiness and hides all direct pywebview access from interface components.
 - `frontend/src/style.css`: restrained dark visual system, responsive layout, and reduced-motion support. Tailwind supplies styling utilities. No shadcn dependency is needed for the current controls.
 
@@ -51,7 +52,7 @@ The application waits for an explicit scan action. Native integration tests over
 
 ## Existing storage
 
-`storage.py` remains independent of the UI stack. It provides batch metadata writes, catalog queries and sorting, summaries, quarantine membership, and clean-exit status. It never opens, moves, or deletes source files. Its behavior is covered by ten tests in `test_storage.py`.
+`storage.py` remains independent of the UI stack. It provides additive schema migration, batch metadata writes, indexed queries, summaries, quarantine membership, and clean-exit status. Read connections do not rerun initialization. It never opens, moves, or deletes source files. Storage behavior is covered by `test_storage.py`.
 
 Quarantine is a virtual candidate list. After review, actual deletion should use the Windows Recycle Bin. Full restoration after an unexpected termination is still a requirement to implement; the current storage module only preserves committed data and detects an unclean exit.
 

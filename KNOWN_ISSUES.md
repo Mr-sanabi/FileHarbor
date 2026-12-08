@@ -1,0 +1,33 @@
+# Reported demo issues
+
+The learner authorized fixes after the initial demo review. Entries below distinguish verified changes from remaining limitations.
+
+## FH-001: Installed games and applications appear as individual cleanup files
+
+- **Priority:** High.
+- **Status:** Implemented and verified for recognized Steam and Epic Games installations.
+- **Example:** A large installed game, such as the learner's Forza Horizon example, contains many internal files. The current catalog categorizes and displays those files individually.
+- **Problem:** Internal installation files are presented as independent cleanup candidates, although the user's intended cleanup unit is the complete installed game or application.
+- **Expected behavior:** Present the installation as one coherent unit for review and cleanup. Do not treat its constituent files as independent unwanted-file candidates.
+- **Fix:** Read Steam library/app manifests and Epic `.item` manifests. Each recognized installation becomes one Games item with an aggregate size, launcher, and contained-file count. Its internal files and recognized launcher manifests are excluded from standalone cleanup rows. Counts now describe catalog items, not the physical file count inside games.
+- **Quarantine:** Whole installations can be marked. Old marks on internal game files are cleared with a notice, never promoted into selecting the complete installation. Other quarantine marks survive the additive schema migration.
+- **Limits:** Requires readable, supported launcher metadata and a new scan. Other launchers, portable programs, missing/malformed manifests, and general Windows application detection are not covered. No game uninstall or real deletion is implemented.
+
+## FH-002: A new page retains the previous page's scroll position
+
+- **Status:** Fixed and verified in the native window.
+- **Fix:** Reset the list after an accepted page/category/sort response and Svelte DOM update. Background refreshes preserve the user's scroll. Backend page clamping also resets the position.
+- **Verification:** Next and previous pages, category and sort changes, and live-update scroll preservation are covered by the desktop smoke check with more than 200 items.
+
+## FH-003: Catalog interaction feels slow while scanning
+
+- **Status:** Measured bottlenecks improved; real-library feedback remains useful.
+- **Findings:** Repeated schema writes on read connections, unindexed sorting, redundant aggregates, a Python lock held across full catalog reads, complete snapshots on every progress poll, and per-row formatter construction.
+- **Fix:** Separate connection opening from schema initialization; indexed page queries; short read transactions outside the writer's Python lock; lightweight revision/progress polling; cached formatters; larger bounded write batches. Ordinary files are published before measuring a large game.
+- **Evidence and tradeoffs:** See [PERFORMANCE.md](PERFORMANCE.md). Reading a 300,000-row catalog improved substantially in the diagnostic; indexes increase storage and write cost. This does not establish a faster full-disk traversal.
+
+## FH-004: One desktop smoke run did not complete
+
+- **Status:** Observed once during development; not reproduced on the next instrumented run.
+- **Action:** Stopped only the owned test process. Added per-step diagnostics, a distinct test-window title, and a 75-second traceback/exit watchdog so the test cannot wait indefinitely. Subsequent 26-step native run passed.
+- **Limit:** The original cause is undetermined. A repeat should be investigated using `.cache/desktop-smoke-trace.log`; a passing retry alone does not establish the cause.

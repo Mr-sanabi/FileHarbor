@@ -1,6 +1,9 @@
 <script lang="ts">
   let { name, size = 18 }: { name: string; size?: number } = $props();
   const paths: Record<string, string[]> = {
+    game: [
+      'M7 6h10c3 0 5 10 4 12-1 2-4-1-6-3H9c-2 2-5 5-6 3-1-2 1-12 4-12 M7 9v5 M4.5 11.5h5 M16 10h.01 M19 13h.01',
+    ],
     grid: ['M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z'],
     archive: ['M3 4h18v5H3z M5 9v11h14V9 M10 13h4'],
     document: ['M14 2H5v20h14V7z M14 2v5h5 M8 12h8 M8 16h6'],

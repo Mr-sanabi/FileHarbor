@@ -6,10 +6,11 @@ import time
 
 import scanner
 import storage
+import installations
 
 
 PAGE_SIZE = 200
-BATCH_SIZE = 250
+BATCH_SIZE = 1000
 
 
 class Application:
@@ -25,6 +26,8 @@ class Application:
         self._worker = None
         self._closing = False
         self._closed = False
+        self._revision = 0
+        self._cleared_component_marks = 0
         self._progress = {"phase": "idle", "discovered": 0, "skipped": 0, "error": None}
         self._skipped_examples = []
         connection = storage.open_database(self._database_path)
@@ -46,12 +49,20 @@ class Application:
             raise ValueError("Page must be a nonnegative integer.")
         if type(descending) is not bool:
             raise ValueError("Sort direction must be a boolean.")
+        # A read transaction gives a consistent page without holding the worker's
+        # Python lock across sorting/aggregation. No schema writes on read paths.
         with self._lock:
-            connection = storage.open_database(self._database_path)
-            try:
+            status = self.get_status()
+        connection = storage.connect_database(self._database_path)
+        try:
+            with connection:
+                connection.execute("BEGIN")
                 overall = storage.get_summary(connection)
                 quarantine = storage.get_summary(connection, quarantine_only=True)
-                filtered = storage.get_summary(connection, category=category, quarantine_only=quarantine_only)
+                if category is None:
+                    filtered = quarantine if quarantine_only else overall
+                else:
+                    filtered = storage.get_summary(connection, category=category, quarantine_only=quarantine_only)
                 last_page = max(0, (filtered["file_count"] - 1) // PAGE_SIZE)
                 page = min(page, last_page)
                 files = storage.get_files(
@@ -59,15 +70,20 @@ class Application:
                     sort_by=sort_by, descending=descending, limit=PAGE_SIZE, offset=page * PAGE_SIZE,
                 )
                 categories = storage.get_categories(connection)
-            finally:
-                connection.close()
-            return {
-                "files": files, "overall": overall, "quarantine": quarantine,
-                "filtered": filtered, "categories": categories,
-                "page": page, "page_size": PAGE_SIZE,
-                "scan": dict(self._progress), "roots": list(self._roots),
-                "recovered": self._recovered,
-            }
+        finally:
+            connection.close()
+        return {
+            "files": files, "overall": overall, "quarantine": quarantine,
+            "filtered": filtered, "categories": categories,
+            "page": page, "page_size": PAGE_SIZE, **status,
+            "roots": list(self._roots), "recovered": self._recovered,
+            "cleared_component_marks": self._cleared_component_marks,
+        }
+
+    def get_status(self):
+        """Cheap progress check; unchanged data does not reload the file table."""
+        with self._lock:
+            return {"revision": self._revision, "scan": dict(self._progress)}
 
     def start_scan(self):
         with self._lock:
@@ -75,12 +91,13 @@ class Application:
                 raise RuntimeError("The application is closing.")
             if self._worker is not None and self._worker.is_alive():
                 return {"started": False}
-            connection = storage.open_database(self._database_path)
+            connection = storage.connect_database(self._database_path)
             try:
                 storage.clear_catalog(connection)
             finally:
                 connection.close()
             self._stop.clear()
+            self._revision += 1
             self._skipped_examples = []
             self._progress = {"phase": "scanning", "discovered": 0, "skipped": 0, "error": None}
             self._recovered = False
@@ -92,7 +109,7 @@ class Application:
         self._stop.set()
         return {"stopping": True}
 
-    def set_quarantine(self, file_ids, quarantined):
+    def set_quarantine(self, file_ids, quarantined, expected_paths=None):
         if not isinstance(file_ids, list) or len(file_ids) > PAGE_SIZE:
             raise ValueError(f"Select at most {PAGE_SIZE} files at a time.")
         if any(type(file_id) is not int or file_id < 1 for file_id in file_ids):
@@ -102,9 +119,21 @@ class Application:
         with self._lock:
             if self._closing:
                 raise RuntimeError("The application is closing.")
-            connection = storage.open_database(self._database_path)
+            connection = storage.connect_database(self._database_path)
             try:
+                if expected_paths is not None and file_ids:
+                    placeholders = ",".join("?" for _ in file_ids)
+                    current = {str(row["id"]): row["path"] for row in connection.execute(
+                        f"SELECT id, path FROM files WHERE id IN ({placeholders})", file_ids
+                    )}
+                    if not isinstance(expected_paths, dict) or any(
+                        not isinstance(expected_paths.get(str(file_id)), str)
+                        or current.get(str(file_id)) != expected_paths[str(file_id)]
+                        for file_id in file_ids
+                    ):
+                        raise ValueError("The selected items changed. Refresh and select them again.")
                 storage.set_quarantine(connection, file_ids, quarantined)
+                self._revision += 1
             finally:
                 connection.close()
         return {"saved": True}
@@ -119,11 +148,23 @@ class Application:
         connection = None
         try:
             with self._lock:
-                connection = storage.open_database(self._database_path)
+                connection = storage.connect_database(self._database_path)
+            games = installations.find_games(self._roots)
+            with self._lock:
+                self._cleared_component_marks = storage.remove_installation_children(
+                    connection, [game.path for game in games]
+                )
+                self._revision += 1
             batch = []
             last_flush = time.monotonic()
+            protected = [game.path for game in games]
+            for game in games:
+                if game.manifest:
+                    protected.append(game.manifest)
+                    if game.source == "Steam":
+                        protected.append(game.manifest.parent / "libraryfolders.vdf")
             for record in scanner.discover_files(
-                self._roots, self._exclusions, self._stop, self._on_skip
+                self._roots, self._exclusions + protected, self._stop, self._on_skip
             ):
                 batch.append(record)
                 if len(batch) >= BATCH_SIZE or time.monotonic() - last_flush >= 0.3:
@@ -132,8 +173,22 @@ class Application:
                     last_flush = time.monotonic()
             if batch:
                 self._save_batch(connection, batch)
+                batch = []
+            for game in games:
+                if self._stop.is_set():
+                    break
+                with self._lock:
+                    self._progress["current_item"] = game.name
+                record = installations.measure_game(game, self._stop, self._on_skip)
+                if record is not None:
+                    batch.append(record)
+                    self._save_batch(connection, batch)
+                    batch = []
+            if batch:
+                self._save_batch(connection, batch)
             with self._lock:
                 self._progress["phase"] = "stopped" if self._stop.is_set() else "completed"
+                self._progress["current_item"] = None
         except Exception as error:
             with self._lock:
                 self._progress["phase"] = "failed"
@@ -146,6 +201,7 @@ class Application:
         with self._lock:
             storage.save_files(connection, batch)
             self._progress["discovered"] += len(batch)
+            self._revision += 1
 
     def _stop_worker(self):
         with self._lock:
@@ -167,7 +223,7 @@ class Application:
         with self._lock:
             if self._closed:
                 return True
-            connection = storage.open_database(self._database_path)
+            connection = storage.connect_database(self._database_path)
             try:
                 storage.finish_session(connection)
             finally:

@@ -6,6 +6,7 @@ are written to the ignored .cache/ directory. A visible test window closes itsel
 """
 
 import base64
+import faulthandler
 import json
 from pathlib import Path
 import sys
@@ -21,6 +22,8 @@ import webview
 from application import Application
 import main as launcher
 import storage
+import scanner
+from test_installations import steam_fixture, epic_fixture
 
 
 def run():
@@ -48,19 +51,27 @@ def run():
             "Projects/settings.json": 800,
             "Other/unknown.data": 2400,
         }
+        manifest.update({f"Documents/paged-{index:03d}.txt": 1 for index in range(205)})
         for name, size in manifest.items():
             target = fixtures / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"x" * size)
+        steam_game = steam_fixture(fixtures / "SteamLibrary")
+        epic_game = fixtures / "EpicGames/Example"
+        epic_fixture(fixtures / "Epic/EpicGamesLauncher/Data/Manifests", epic_game, "Epic Demo")
+        (epic_game / "game-content.zip").write_bytes(b"g" * 800)
+        expected_items = len(manifest) + 2
         application = Application(temporary / "catalog.sqlite3", [fixtures])
         window = None
 
         def wait(expression, label, timeout=25):
+            print(f"Checking: {label}", flush=True)
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 try:
                     if window.evaluate_js(expression):
                         checks.append(label)
+                        print(f"Passed: {label}", flush=True)
                         return
                 except Exception:
                     pass  # The document/bridge may still be loading.
@@ -83,15 +94,43 @@ def run():
         def exercise():
             nonlocal window
             window = webview.windows[-1]
+            window.set_title("FileHarbor - automated fixture check")
             try:
                 wait("!!document.querySelector('[data-testid=scan-button]') && !document.querySelector('[data-testid=scan-button]').disabled", "Desktop bridge ready")
                 screenshot("demo-empty.png")
                 window.evaluate_js("document.querySelector('[data-testid=scan-button]').click()")
-                wait(f"document.querySelectorAll('tbody tr').length === {len(manifest)}", "Real scan renders all fixture files")
-                assert application.get_snapshot()["overall"]["total_bytes"] == sum(manifest.values())
+                wait("document.querySelectorAll('tbody tr').length >= 40", "Live scan renders initial rows")
+                window.evaluate_js("document.querySelector('.table-scroll').scrollTop = 600")
+                time.sleep(1.0)
+                wait("document.querySelector('.table-scroll').scrollTop > 400", "Background updates preserve list scroll")
+                wait(f"document.querySelectorAll('.stat-value')[1].innerText === '{expected_items}'", "Real scan includes whole installations")
+                wait("document.querySelectorAll('tbody tr').length === 200", "Catalog is paginated")
+                assert application.get_snapshot()["overall"]["total_bytes"] == sum(manifest.values()) + 809
                 screenshot("demo-catalog.png")
+                window.evaluate_js("document.querySelector('.table-scroll').scrollTop = 600; document.querySelector('[aria-label=\"Next page\"]').click()")
+                wait("document.querySelector('.page-number').innerText.startsWith('2') && document.querySelector('.table-scroll').scrollTop === 0", "Next page starts at top")
+                window.evaluate_js("document.querySelector('.table-scroll').scrollTop = 600; document.querySelector('[aria-label=\"Previous page\"]').click()")
+                wait("document.querySelector('.page-number').innerText.startsWith('1') && document.querySelector('.table-scroll').scrollTop === 0", "Previous page starts at top")
+                window.evaluate_js("document.querySelector('.table-scroll').scrollTop = 600; Array.from(document.querySelectorAll('nav button')).find(b => b.innerText.startsWith('Documents')).click()")
+                wait("document.querySelector('h1').innerText === 'Documents' && document.querySelector('.table-scroll').scrollTop === 0", "Category switch starts at top")
+                window.evaluate_js("document.querySelector('.table-scroll').scrollTop = 600; const sort = document.querySelector('select'); sort.value = 'date-asc'; sort.dispatchEvent(new Event('change', {bubbles:true}));")
+                wait("document.querySelector('.table-scroll').scrollTop === 0", "New sort starts at top")
+                window.evaluate_js("Array.from(document.querySelectorAll('nav button')).find(b => b.innerText.startsWith('Games')).click()")
+                wait("document.querySelectorAll('tbody tr').length === 2 && document.querySelector('tbody').innerText.includes('Epic Demo') && document.querySelector('tbody').innerText.includes('A Steam Game')", "Steam and Epic display as two whole items")
+                screenshot("demo-games.png")
+                window.evaluate_js("Array.from(document.querySelectorAll('tbody tr')).find(row => row.innerText.includes('A Steam Game')).querySelector('input').click()")
+                wait("!!document.querySelector('[data-testid=quarantine-action]')", "Whole game selection ready")
+                window.evaluate_js("document.querySelector('[data-testid=quarantine-action]').click()")
+                wait("!!document.querySelector('.quarantine-mark')", "Whole installation can be marked")
+                window.evaluate_js("Array.from(document.querySelectorAll('nav button')).find(b => b.innerText.startsWith('Quarantine')).click()")
+                wait("document.querySelectorAll('tbody tr').length === 1 && document.querySelector('tbody').innerText.includes('A Steam Game')", "Quarantine contains the whole game only")
+                window.evaluate_js("document.querySelector('tbody input').click()")
+                wait("!!document.querySelector('[data-testid=quarantine-action]')", "Whole game removal ready")
+                window.evaluate_js("document.querySelector('[data-testid=quarantine-action]').click()")
+                wait("!!document.querySelector('[data-testid=empty-state]')", "Whole game mark removed")
                 window.evaluate_js("Array.from(document.querySelectorAll('nav button')).find(b => b.innerText.startsWith('Archives')).click()")
                 wait("document.querySelectorAll('tbody tr').length === 3 && document.querySelector('tbody').innerText.includes('project-backup.zip')", "Archive category filters files")
+                window.evaluate_js("const select = document.querySelector('select'); select.value = 'size-desc'; select.dispatchEvent(new Event('change', {bubbles:true}));")
                 wait("document.querySelector('tbody tr .file-name').innerText === 'project-backup.zip'", "Largest archive appears first")
                 window.evaluate_js("const select = document.querySelector('select'); select.value = 'size-asc'; select.dispatchEvent(new Event('change', {bubbles:true}));")
                 wait("document.querySelector('tbody tr .file-name').innerText === 'old-export.zip'", "Sort changes actual row order")
@@ -112,6 +151,8 @@ def run():
                 wait("document.documentElement.scrollWidth <= window.innerWidth + 1", "Minimum window width has no horizontal overflow")
                 screenshot("demo-compact.png")
                 assert all((fixtures / name).stat().st_size == size for name, size in manifest.items())
+                assert (steam_game / "assets.zip").read_bytes() == b"abc"
+                assert (epic_game / "game-content.zip").stat().st_size == 800
                 checks.append("Original fixture files unchanged")
             except Exception:
                 failures.append(traceback.format_exc())
@@ -125,8 +166,20 @@ def run():
                 return original_start(exercise, *args, **kwargs)
 
             arguments = ["main.py", "--scan-root", str(fixtures), "--database", str(temporary / "catalog.sqlite3")]
-            with patch("main.Application", return_value=application), patch.object(sys, "argv", arguments), patch.object(webview, "start", side_effect=start_for_test):
-                launcher.main()
+            original_discover = scanner.discover_files
+
+            def paced_discovery(*args, **kwargs):
+                for record in original_discover(*args, **kwargs):
+                    yield record
+                    time.sleep(0.012)
+
+            with (cache / "desktop-smoke-trace.log").open("w") as trace:
+                faulthandler.dump_traceback_later(75, file=trace, exit=True)
+                try:
+                    with patch("main.Application", return_value=application), patch.object(sys, "argv", arguments), patch.object(webview, "start", side_effect=start_for_test), patch("scanner.discover_files", side_effect=paced_discovery):
+                        launcher.main()
+                finally:
+                    faulthandler.cancel_dump_traceback_later()
         finally:
             application.close()
         connection = storage.open_database(temporary / "catalog.sqlite3")

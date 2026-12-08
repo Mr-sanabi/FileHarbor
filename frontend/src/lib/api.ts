@@ -25,6 +25,9 @@ async function bridge(): Promise<DesktopBridge> {
 }
 
 export const api = {
+  async status() {
+    return (await bridge()).get_status();
+  },
   async snapshot(options: CatalogOptions) {
     return (await bridge()).get_snapshot(options);
   },
@@ -34,7 +37,7 @@ export const api = {
   async stopScan() {
     return (await bridge()).stop_scan();
   },
-  async quarantine(ids: number[], marked: boolean) {
-    return (await bridge()).set_quarantine(ids, marked);
+  async quarantine(ids: number[], marked: boolean, expectedPaths: Record<string, string>) {
+    return (await bridge()).set_quarantine(ids, marked, expectedPaths);
   },
 };

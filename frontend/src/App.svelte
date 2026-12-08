@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import Icon from './lib/Icon.svelte';
   import { api } from './lib/api';
-  import { categories, fileName, parentPath, formatBytes } from './lib/types';
+  import { categories, displayName, parentPath, formatBytes } from './lib/types';
   import type { Category, CatalogOptions, Snapshot, SortField, View } from './lib/types';
 
   let snapshot = $state<Snapshot | null>(null);
@@ -17,6 +17,13 @@
   let error = $state('');
   let requestVersion = 0;
   let fetching = false;
+  let tableScroll: HTMLDivElement;
+  let polling = false;
+  const dateFormat = new Intl.DateTimeFormat('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
 
   const files = $derived(snapshot?.files ?? []);
   const scanning = $derived(snapshot?.scan.phase === 'scanning');
@@ -25,7 +32,7 @@
   const filtered = $derived(snapshot?.filtered ?? { file_count: 0, total_bytes: 0 });
   const activeCategory = $derived(categories.find((item) => item.id === category));
   const title = $derived(
-    view === 'quarantine' ? 'Quarantine' : (activeCategory?.label ?? 'All files'),
+    view === 'quarantine' ? 'Quarantine' : (activeCategory?.label ?? 'All items'),
   );
   const allChecked = $derived(
     files.length > 0 && files.every((file) => selected.includes(file.id)),
@@ -39,7 +46,9 @@
     scanning
       ? stopping
         ? 'Stopping scan'
-        : 'Scanning your files'
+        : snapshot?.scan.current_item
+          ? `Measuring ${snapshot.scan.current_item}`
+          : 'Scanning your files'
       : snapshot?.scan.phase === 'completed'
         ? 'Scan complete'
         : snapshot?.scan.phase === 'stopped'
@@ -61,18 +70,28 @@
     return { view, category: view === 'quarantine' ? null : category, sort_by, descending, page };
   }
 
-  async function refresh(showLoading = false) {
+  async function refresh(showLoading = false, resetScroll = false) {
     const version = ++requestVersion;
     fetching = true;
     if (showLoading) loading = true;
     try {
       const next = await api.snapshot(options());
       if (version !== requestVersion) return;
+      const clampedPage = next.page !== page;
+      const selectedPaths = new Map(
+        files.filter((file) => selected.includes(file.id)).map((file) => [file.id, file.path]),
+      );
       snapshot = next;
       page = next.page;
-      selected = selected.filter((id) => next.files.some((file) => file.id === id));
+      selected = selected.filter((id) =>
+        next.files.some((file) => file.id === id && file.path === selectedPaths.get(id)),
+      );
       if (next.scan.phase !== 'scanning') stopping = false;
       error = '';
+      if (resetScroll || clampedPage) {
+        await tick();
+        if (version === requestVersion) tableScroll?.scrollTo({ top: 0, left: 0 });
+      }
     } catch (failure) {
       if (version === requestVersion)
         error = failure instanceof Error ? failure.message : String(failure);
@@ -89,7 +108,7 @@
     category = nextCategory;
     page = 0;
     selected = [];
-    void refresh(true);
+    void refresh(true, true);
   }
 
   function toggle(id: number) {
@@ -108,7 +127,7 @@
       } else {
         await api.startScan();
       }
-      await refresh();
+      await refresh(false, true);
     } catch (failure) {
       stopping = false;
       error = failure instanceof Error ? failure.message : String(failure);
@@ -121,7 +140,12 @@
     mutating = true;
     error = '';
     try {
-      await api.quarantine([...selected], view !== 'quarantine');
+      const paths = Object.fromEntries(
+        files
+          .filter((file) => selected.includes(file.id))
+          .map((file) => [String(file.id), file.path]),
+      );
+      await api.quarantine([...selected], view !== 'quarantine', paths);
       selected = [];
       await refresh();
     } catch (failure) {
@@ -134,12 +158,12 @@
   function changePage(delta: number) {
     page += delta;
     selected = [];
-    void refresh(true);
+    void refresh(true, true);
   }
   function changeSort() {
     page = 0;
     selected = [];
-    void refresh(true);
+    void refresh(true, true);
   }
   function categoryCount(id: Category) {
     return snapshot?.categories.find((item) => item.category === id)?.file_count ?? 0;
@@ -148,17 +172,27 @@
     return snapshot?.categories.find((item) => item.category === id)?.total_bytes ?? 0;
   }
   function date(timestamp: number) {
-    return new Date(timestamp * 1000).toLocaleDateString('en-GB', {
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-    });
+    return dateFormat.format(new Date(timestamp * 1000));
+  }
+
+  async function pollProgress() {
+    if (fetching || mutating || polling) return;
+    polling = true;
+    try {
+      const update = await api.status();
+      if (!snapshot || update.revision > snapshot.revision) await refresh();
+      else if (update.revision === snapshot.revision) snapshot = { ...snapshot, scan: update.scan };
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure);
+    } finally {
+      polling = false;
+    }
   }
 
   onMount(() => {
     void refresh();
     const timer = setInterval(() => {
-      if (!fetching && !mutating && scanning) void refresh();
+      if (scanning) void pollProgress();
     }, 650);
     return () => {
       clearInterval(timer);
@@ -191,11 +225,11 @@
     <nav aria-label="File categories" class="navigation">
       <p class="nav-caption">WORKSPACE</p>
       <button class:active={view === 'catalog' && !category} onclick={() => navigate('catalog')}>
-        <Icon name="grid" /><span>All files</span><span class="nav-count">
+        <Icon name="grid" /><span>All items</span><span class="nav-count">
           {total.file_count.toLocaleString('en-US')}
         </span>
       </button>
-      <p class="nav-caption categories-caption">FILE TYPES</p>
+      <p class="nav-caption categories-caption">CATEGORIES</p>
       {#each categories as item}
         <button
           class:active={view === 'catalog' && category === item.id}
@@ -289,6 +323,15 @@
           </span>
         </div>
       {/if}
+      {#if snapshot?.cleared_component_marks}
+        <div class="notice flex items-center gap-3" role="status">
+          <Icon name="shield" size={16} />
+          <span>
+            {snapshot.cleared_component_marks} old marks on internal game files were cleared. Review the
+            whole installation in Games before setting it aside.
+          </span>
+        </div>
+      {/if}
 
       <section class="stats-grid" aria-label="Catalog summary">
         <div class="stat-card">
@@ -296,14 +339,14 @@
             <span>Catalog size</span><Icon name="drive" size={16} />
           </div>
           <div class="stat-value">{formatBytes(total.total_bytes)}</div>
-          <p>Across indexed files</p>
+          <p>Across cataloged items</p>
         </div>
         <div class="stat-card">
           <div class="stat-label flex items-center justify-between">
-            <span>Files indexed</span><Icon name="file" size={16} />
+            <span>Items indexed</span><Icon name="file" size={16} />
           </div>
           <div class="stat-value">{total.file_count.toLocaleString('en-US')}</div>
-          <p>{snapshot?.categories.length ?? 0} file types represented</p>
+          <p>{snapshot?.categories.length ?? 0} categories represented</p>
         </div>
         <button class="stat-card quarantine-stat" onclick={() => navigate('quarantine')}>
           <div class="stat-label flex items-center justify-between">
@@ -311,7 +354,7 @@
           </div>
           <div class="stat-value">{formatBytes(quarantine.total_bytes)}</div>
           <p>
-            {quarantine.file_count.toLocaleString('en-US')} files awaiting your review
+            {quarantine.file_count.toLocaleString('en-US')} items awaiting your review
             <span>↗</span>
           </p>
         </button>
@@ -319,8 +362,8 @@
 
       <section class="distribution" aria-label="File size distribution">
         <div class="flex items-center justify-between">
-          <h2>Space by file type</h2>
-          <span class="distribution-note">Based on indexed files</span>
+          <h2>Space by category</h2>
+          <span class="distribution-note">Based on cataloged items</span>
         </div>
         <div class="distribution-bar" class:empty={total.total_bytes === 0}>
           {#each categories as item}
@@ -359,7 +402,7 @@
                 ? 'Review queue'
                 : activeCategory
                   ? `${activeCategory.label}`
-                  : 'Your files'}
+                  : 'Catalog items'}
             </h2>
             <span class="count-badge">{filtered.file_count.toLocaleString('en-US')}</span>
           </div>
@@ -420,6 +463,7 @@
         {/if}
 
         <div
+          bind:this={tableScroll}
           class="table-scroll"
           class:table-loading={loading && files.length > 0}
           aria-busy={loading}
@@ -431,7 +475,7 @@
                   <th class="checkbox-cell">
                     <input
                       type="checkbox"
-                      aria-label="Select all files on this page"
+                      aria-label="Select all items on this page"
                       checked={allChecked}
                       onchange={() => (selected = allChecked ? [] : files.map((file) => file.id))}
                     />
@@ -446,7 +490,7 @@
                     <td class="checkbox-cell">
                       <input
                         type="checkbox"
-                        aria-label={`Select ${fileName(file.path)}`}
+                        aria-label={`Select ${displayName(file)}`}
                         checked={selected.includes(file.id)}
                         onchange={() => toggle(file.id)}
                       />
@@ -470,7 +514,7 @@
                               title={file.path}
                               onclick={() => toggle(file.id)}
                             >
-                              {fileName(file.path)}
+                              {displayName(file)}
                             </button>{#if file.in_quarantine}<span
                                 class="quarantine-mark"
                                 title="In quarantine"
@@ -478,7 +522,14 @@
                                 <Icon name="shield" size={12} />
                               </span>{/if}
                           </div>
-                          <p class="file-path" title={file.path}>{parentPath(file.path)}</p>
+                          <p class="file-path" title={file.path}>
+                            {#if file.entry_kind === 'installation'}
+                              {file.source} · {file.contained_files.toLocaleString('en-US')}
+                              {file.contained_files === 1 ? 'file' : 'files'}
+                              {#if !file.measurement_complete}
+                                · Partial size{/if}
+                            {:else}{parentPath(file.path)}{/if}
+                          </p>
                         </div>
                       </div>
                     </td>
@@ -541,8 +592,8 @@
         <footer class="table-footer flex items-center justify-between">
           <span>
             {filtered.file_count
-              ? `${page * (snapshot?.page_size ?? 200) + 1}–${Math.min((page + 1) * (snapshot?.page_size ?? 200), filtered.file_count)} of ${filtered.file_count.toLocaleString('en-US')} files`
-              : 'No files to display'}<span class="footer-dot">·</span>{formatBytes(
+              ? `${page * (snapshot?.page_size ?? 200) + 1}–${Math.min((page + 1) * (snapshot?.page_size ?? 200), filtered.file_count)} of ${filtered.file_count.toLocaleString('en-US')} items`
+              : 'No items to display'}<span class="footer-dot">·</span>{formatBytes(
               filtered.total_bytes,
             )}
           </span>

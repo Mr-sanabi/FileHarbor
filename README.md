@@ -6,7 +6,7 @@ Working codename for a Windows application that helps find and review unwanted f
 
 The first working desktop demo connects a real file scanner, SQLite storage, and a Svelte interface inside pywebview. It supports live category counts and sizes, a file-type distribution chart, sorting, paginated file lists, and adding/removing quarantine marks.
 
-Quarantine is a review list: source files are never moved, opened, or deleted by this demo. Sending files to the Recycle Bin and complete crash-time recovery are future work.
+Quarantine is a review list: files are never moved or deleted by this demo. Discovery reads filesystem metadata and supported launcher manifests, without opening cataloged file contents. Sending files to the Recycle Bin and complete crash-time recovery are future work.
 
 ## Run the demo
 
@@ -39,6 +39,16 @@ The dependencies and frontend build are already prepared in the current developm
 4. Select rows and choose **Add to quarantine**. One selection is saved as one operation.
 5. Open **Quarantine** to review the selection and remove marks if needed.
 
+### Games are whole catalog items
+
+Recognized Steam and Epic Games installations appear once in **Games**, with the launcher, total measured size, and number of contained files. Their component files are not separate cleanup candidates. An incomplete size measurement is labeled. Catalog counts refer to items: a game is one item regardless of how many files it contains.
+
+After updating, restart the desktop window and run a new scan. Existing databases migrate additively. If old quarantine marks point to internal files of a recognized game, the marks are cleared with a notice; the complete game is not automatically selected. Other marks remain intact. Removal from quarantine only removes the mark.
+
+Whole-drive scans locate Steam through its registry/library metadata and Epic through ProgramData manifests. Scoped development scans use metadata under their scan roots. Recognized game roots are measured separately, including games beneath otherwise excluded Program Files directories. Only launcher metadata is opened; game contents are inspected through filesystem metadata. Unknown launchers or unreadable/malformed installation metadata are not universally recognized.
+
+See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for fix coverage and [PERFORMANCE.md](PERFORMANCE.md) for measurements and the code-review route.
+
 **Stop scan** cancels discovery while retaining the records found so far for the current session. Closing the window stops the worker before normal-exit cleanup. After a normal exit, only quarantined records are retained; after an unexpected exit, committed catalog records are available and a recovery notice is shown. Automatic continuation of a previously interrupted scan, restoration of the previous UI selection, and recovery of uncommitted batches are not implemented.
 
 The demo skips inaccessible paths and reports their count. Initial exclusions are the current Windows, Program Files, Program Files (x86), ProgramData, and current user's AppData directories; each drive's Recycle Bin, System Volume Information, and Recovery directories; and this project's runtime/cache/database folders. Symlinks and Windows junctions are not followed. No file extensions are excluded. Changing exclusion settings through the UI is deferred.
@@ -61,13 +71,13 @@ Set-Location ..
 .\.venv\Scripts\python.exe tools\smoke_desktop.py
 ```
 
-The 23 unit tests use temporary data inside this project. The Windows desktop smoke check opens a real test window, scans generated fixtures, exercises the Svelte/Python bridge, filtering, sorting, quarantine addition/removal, compact layout, and clean shutdown, then closes itself. Fixture presence and sizes are checked; a separate scanner test verifies metadata discovery does not open file contents. Screenshots and results are saved under the ignored `.cache/` directory.
+The 37 unit tests use temporary data inside this project. The desktop smoke check exercises 26 scenarios through a real window: live updates, pagination/scroll behavior, Steam/Epic groups, quarantine, sorting, compact layout and shutdown. It uses generated fixtures, closes itself, and has a 75-second watchdog. Fixture presence and sizes are checked; metadata-only traversal is checked separately. Screenshots/results are saved under `.cache/`.
 
 ## Planned behavior
 
 - Discover files and display virtual categories without moving the original files.
 - Sort by file type, size, and last modification date.
-- Show discovered file counts and total sizes while scanning.
+- Show catalog item counts and total sizes while scanning.
 - Keep deletion candidates in a virtual quarantine for manual review.
 - Send reviewed files to the Windows Recycle Bin.
 - Store catalog metadata and quarantine state in SQLite.
@@ -84,11 +94,12 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the selected responsibilities, visual
 
 `storage.py` uses Python's standard-library `sqlite3` module. It stores file metadata, not file contents, and never opens, moves, or deletes source files.
 
-The database contains a `files` table and a singleton `app_state` row for the clean-exit status. Each file has an id, path, category, byte size, last modification timestamp, and quarantine mark. Paths are matched by exact text; the future scanner must supply consistent paths.
+The database contains a `files` table and a singleton `app_state` row for the clean-exit status. Catalog records include id, path, category, byte size, modification timestamp, quarantine mark, entry kind, display name, launcher source, contained-file count, and measurement completeness. Paths are matched by exact text; the scanner supplies consistent paths.
 
 | Function | Responsibility |
 | --- | --- |
 | `open_database(path)` | Open the database and create the initial schema. The parent directory must exist. |
+| `connect_database(path)` | Open an initialized database without schema writes. |
 | `begin_session(connection)` | Read the prior exit status, mark this run incomplete, and return whether recovery is needed. |
 | `save_files(connection, records)` | Save a batch in one transaction; repeated paths update metadata while preserving ids and quarantine marks. |
 | `get_files(connection, ...)` | Return dictionaries, optionally filtered, sorted, and paginated with a limit and offset. |
