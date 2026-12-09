@@ -334,9 +334,6 @@ h1 {
 .quarantine-stat .stat-value {
   color: #bdd9c8;
 }
-.quarantine-stat:hover {
-  border-color: #5a7d66;
-}
 .quarantine-stat p {
   display: flex;
   align-items: center;
