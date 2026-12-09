@@ -127,10 +127,6 @@ select {
   border-radius: 6px;
   text-align: left;
 }
-.navigation button:hover {
-  background: #202427;
-  color: #e0e5e8;
-}
 .navigation button.active {
   background: #252b28;
   border-color: #35423b;
@@ -374,9 +370,6 @@ h2 {
   min-width: 3px;
   flex-basis: 0;
   opacity: 0.86;
-}
-.distribution-bar button:hover {
-  opacity: 1;
 }
 .distribution-legend {
   gap: 8px 17px;
