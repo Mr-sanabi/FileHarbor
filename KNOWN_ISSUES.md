@@ -31,3 +31,12 @@ The learner authorized fixes after the initial demo review. Entries below distin
 - **Status:** Observed once during development; not reproduced on the next instrumented run.
 - **Action:** Stopped only the owned test process. Added per-step diagnostics, a distinct test-window title, and a 75-second traceback/exit watchdog so the test cannot wait indefinitely. Subsequent 26-step native run passed.
 - **Limit:** The original cause is undetermined. A repeat should be investigated using `.cache/desktop-smoke-trace.log`; a passing retry alone does not establish the cause.
+
+## FH-005: Intermittent brightness shift and reduced pointer smoothness
+
+- **Status:** Reported on the user's display; cause unconfirmed.
+- **Trigger:** Sometimes hovering the In quarantine card appears to change brightness, followed by pointer movement feeling like 60 Hz. The user confirmed that scanning is unrelated and the freezes persist after moving away from the card. Whether brightness affects the entire display still needs confirmation.
+- **Inspection:** The card's hover rule changes its border color only. No whole-window brightness/filter effect is defined. This does not rule out rendering/compositor or display behavior.
+- **Diagnostic:** `start-demo.ps1 -SoftwareRendering` passes WebView2's `--disable-gpu` flag through a process-local environment variable. Compare with a normal launch, closing the app between runs. This is an optional development test, not a confirmed fix or a production default; software rendering can also be slower. No Windows, driver, HDR, or VRR settings are changed.
+- **Isolation:** Software rendering uses `.cache/webview-software` so its browser arguments do not conflict with a running normal WebView2 profile. The initial shared-profile test failed to initialize with `0x8007139F`.
+- **Verification:** Launcher argument/default checks passed. The native diagnostic run passed all 26 interaction checks with screenshot capture omitted. The preceding run stalled at a DevTools screenshot capture and was stopped by the watchdog; that capture-path failure remains unresolved. These checks do not measure physical display refresh or establish that the user's hover-triggered freezes are fixed.

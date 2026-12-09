@@ -31,6 +31,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start-demo.ps1
 
 The dependencies and frontend build are already prepared in the current development checkout. A fresh clone needs the setup commands above. Python dependency versions are listed in `requirements.txt`; the frontend has a committed npm lockfile. TypeScript 6.0.3 is pinned for compatibility with the current Svelte checker.
 
+For diagnosing intermittent brightness/pointer-smoothness issues, close the app and compare a normal launch with:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start-demo.ps1 -SoftwareRendering
+```
+
+This disables WebView2 GPU acceleration for that launch only, preserving existing WebView2 arguments. It is a diagnostic comparison, not a confirmed fix; software rendering may itself be slower. Launch without the switch to return to the default. Windows display and driver settings are unchanged. See [Microsoft's development-only browser flags](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/webview-features-flags).
+
 ### First session
 
 1. Click **Scan computer**. Discovery runs only after this action, across fixed and removable local Windows drives. Network drives are excluded.

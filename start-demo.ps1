@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$ScanRoot
+    [string]$ScanRoot,
+    [switch]$SoftwareRendering
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,12 +15,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'frontend\dist\index.h
     throw 'Build the frontend first: cd frontend; npm ci; npm run build.'
 }
 
-if ($ScanRoot) {
-    & $pythonExecutable $entrypoint --scan-root $ScanRoot
-}
-else {
-    & $pythonExecutable $entrypoint
-}
+$launchArguments = @($entrypoint)
+if ($ScanRoot) { $launchArguments += @('--scan-root', $ScanRoot) }
+if ($SoftwareRendering) { $launchArguments += '--software-rendering' }
+& $pythonExecutable @launchArguments
 if ($LASTEXITCODE -ne 0) {
     throw "FileHarbor exited with code $LASTEXITCODE. See the output above."
 }

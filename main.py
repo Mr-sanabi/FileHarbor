@@ -1,6 +1,7 @@
 """FileHarbor desktop launcher. Build frontend/ before launching."""
 
 import argparse
+import os
 from pathlib import Path
 
 from application import Application
@@ -37,10 +38,18 @@ def main():
     parser.add_argument("--scan-root", action="append", type=Path, help="Override scan roots for local development/testing; repeat for multiple roots.")
     parser.add_argument("--database", type=Path, default=ROOT / "data" / "catalog.sqlite3")
     parser.add_argument("--debug", action="store_true", help="Enable webview developer tools.")
+    parser.add_argument("--software-rendering", action="store_true",
+                        help="Diagnostic only: disable WebView2 GPU acceleration for this process.")
     args = parser.parse_args()
     entrypoint = ROOT / "frontend" / "dist" / "index.html"
     if not entrypoint.is_file():
         parser.error("Frontend is not built. Run npm install and npm run build inside frontend/.")
+    if args.software_rendering:
+        # Set before WebView2 initializes. Never persist this in Windows settings.
+        variable = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+        existing = os.environ.get(variable, "")
+        os.environ[variable] = f"{existing} --disable-gpu".strip()
+        print("FileHarbor: software rendering diagnostic enabled for this launch.", flush=True)
     import webview
 
     roots = args.scan_root if args.scan_root else local_roots()
@@ -51,8 +60,10 @@ def main():
             width=1320, height=860, min_size=(960, 640), background_color="#111315",
         )
         window.events.closing += application.close
+        # Different browser flags cannot share a running WebView2 profile.
+        profile = "webview-software" if args.software_rendering else "webview"
         webview.start(gui="edgechromium", http_server=True, debug=args.debug,
-                      private_mode=True, storage_path=str(ROOT / ".cache" / "webview"))
+                      private_mode=True, storage_path=str(ROOT / ".cache" / profile))
     except BaseException:
         application.abort()
         raise
