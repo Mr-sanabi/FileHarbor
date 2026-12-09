@@ -19,11 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import webview
-from application import Application
-import main as launcher
-import storage
-import scanner
-from test_installations import steam_fixture, epic_fixture
+from fileharbor import main as launcher, scanner, storage
+from fileharbor.application import Application
+from tests.test_installations import steam_fixture, epic_fixture
 
 
 def run():
@@ -165,7 +163,7 @@ def run():
             def start_for_test(*args, **kwargs):
                 return original_start(exercise, *args, **kwargs)
 
-            arguments = ["main.py", "--scan-root", str(fixtures), "--database", str(temporary / "catalog.sqlite3")]
+            arguments = ["fileharbor.main", "--scan-root", str(fixtures), "--database", str(temporary / "catalog.sqlite3")]
             original_discover = scanner.discover_files
 
             def paced_discovery(*args, **kwargs):
@@ -176,7 +174,7 @@ def run():
             with (cache / "desktop-smoke-trace.log").open("w") as trace:
                 faulthandler.dump_traceback_later(75, file=trace, exit=True)
                 try:
-                    with patch("main.Application", return_value=application), patch.object(sys, "argv", arguments), patch.object(webview, "start", side_effect=start_for_test), patch("scanner.discover_files", side_effect=paced_discovery):
+                    with patch.object(launcher, "Application", return_value=application), patch.object(sys, "argv", arguments), patch.object(webview, "start", side_effect=start_for_test), patch.object(scanner, "discover_files", side_effect=paced_discovery):
                         launcher.main()
                 finally:
                     faulthandler.cancel_dump_traceback_later()

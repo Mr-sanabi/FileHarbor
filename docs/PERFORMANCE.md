@@ -46,6 +46,6 @@ No durability setting was weakened, and WAL mode was not enabled as part of this
 
 ## Code review route
 
-Start with `frontend/src/lib/api.ts` and `main.py` to see the small bridge. Then read `Application.get_status`, `get_snapshot`, and `_scan`: these coordinate progress, pages, and the worker. `scanner.py` only traverses metadata; `installations.py` recognizes launcher boundaries and aggregates a game into one item; `storage.py` handles SQL and transactions.
+Start with `frontend/src/lib/api.ts` and `fileharbor/main.py` to see the small bridge. Then read `Application.get_status`, `get_snapshot`, and `_scan` in `fileharbor/application.py` to see how progress, pages, and the worker interact. In the same package, `scanner.py` traverses metadata, `installations.py` recognizes launcher boundaries and aggregates a game into one item, and `storage.py` handles SQL and transactions.
 
 The regression tests cover old-schema quarantine preservation, whole-game grouping, stale selection rejection, progress access during a slow page read, early publication of loose files, and native-window pagination behavior. Whole-application uninstall and full crash-time restoration remain separate future work.

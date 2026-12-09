@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 
-import storage
+from fileharbor import storage
 
 
 def file_record(path, size=100, category="archives", modified_at=1700000000.0):
@@ -21,7 +21,7 @@ class StorageTests(unittest.TestCase):
     def setUp(self):
         # Keep test databases inside the project, without inspecting real files.
         self.directory = tempfile.TemporaryDirectory(
-            prefix=".storage-test-", dir=Path(__file__).parent
+            prefix=".storage-test-", dir=Path(__file__).resolve().parents[1]
         )
         self.database_path = Path(self.directory.name) / "catalog.sqlite3"
         self.connection = storage.open_database(self.database_path)

@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 
-import scanner
+from . import scanner
 
 
 @dataclass(frozen=True)

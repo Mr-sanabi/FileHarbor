@@ -4,9 +4,7 @@ from pathlib import Path
 import threading
 import time
 
-import scanner
-import storage
-import installations
+from . import installations, scanner, storage
 
 
 PAGE_SIZE = 200

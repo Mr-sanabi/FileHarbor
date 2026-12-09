@@ -5,14 +5,14 @@ import time
 import unittest
 from unittest.mock import patch
 
-from application import Application, PAGE_SIZE
-import storage
-from test_installations import steam_fixture, epic_fixture
+from fileharbor import installations, scanner, storage
+from fileharbor.application import Application, PAGE_SIZE
+from tests.test_installations import steam_fixture, epic_fixture
 
 
 class ApplicationTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix=".demo-test-", dir=Path(__file__).parent)
+        self.directory = tempfile.TemporaryDirectory(prefix=".demo-test-", dir=Path(__file__).resolve().parents[1])
         self.root = Path(self.directory.name)
         self.files = self.root / "input"
         self.files.mkdir()
@@ -122,7 +122,7 @@ class ApplicationTests(unittest.TestCase):
                 yield {"path": f"D:/synthetic/{index}.zip", "category": "archives", "size_bytes": 10, "modified_at": 1.0}
                 time.sleep(0.005)
 
-        with patch("application.scanner.discover_files", side_effect=slow_discovery):
+        with patch.object(scanner, "discover_files", side_effect=slow_discovery):
             self.application.start_scan()
             self.assertFalse(self.application.start_scan()["started"])
             time.sleep(0.02)
@@ -171,7 +171,7 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(snapshot["files"][0]["contained_files"], 2)
 
     def test_progress_check_does_not_query_the_database(self):
-        with patch("application.storage.connect_database", side_effect=AssertionError("No SQL for progress")):
+        with patch.object(storage, "connect_database", side_effect=AssertionError("No SQL for progress")):
             status = self.application.get_status()
         self.assertEqual(status["revision"], 0)
         self.assertEqual(status["scan"]["phase"], "idle")
@@ -181,7 +181,6 @@ class ApplicationTests(unittest.TestCase):
         (self.files / "personal.txt").write_bytes(b"abc")
         entered = threading.Event()
         release = threading.Event()
-        import installations
         original = installations.measure_game
 
         def delayed(*args, **kwargs):
@@ -190,7 +189,7 @@ class ApplicationTests(unittest.TestCase):
                 raise TimeoutError("Test game barrier timed out")
             return original(*args, **kwargs)
 
-        with patch("application.installations.measure_game", side_effect=delayed):
+        with patch.object(installations, "measure_game", side_effect=delayed):
             self.application.start_scan()
             try:
                 self.assertTrue(entered.wait(2))
@@ -238,7 +237,7 @@ class ApplicationTests(unittest.TestCase):
             self.application.get_status()
             progress_done.set()
 
-        with patch("application.storage.get_files", side_effect=delayed):
+        with patch.object(storage, "get_files", side_effect=delayed):
             reader = threading.Thread(target=read_snapshot)
             reader.start()
             self.assertTrue(entered.wait(2))

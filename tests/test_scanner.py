@@ -4,12 +4,12 @@ import threading
 import unittest
 from unittest.mock import patch
 
-import scanner
+from fileharbor import scanner
 
 
 class ScannerTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix=".demo-test-", dir=Path(__file__).parent)
+        self.directory = tempfile.TemporaryDirectory(prefix=".demo-test-", dir=Path(__file__).resolve().parents[1])
         self.root = Path(self.directory.name)
 
     def tearDown(self):
@@ -58,7 +58,7 @@ class ScannerTests(unittest.TestCase):
                 raise PermissionError("Test access denied")
             return original_scandir(path)
 
-        with patch("scanner.os.scandir", side_effect=guarded_scandir):
+        with patch.object(scanner.os, "scandir", side_effect=guarded_scandir):
             records = list(scanner.discover_files([self.root], on_skip=lambda path, reason: skipped.append((path, reason))))
         self.assertEqual(len(records), 1)
         self.assertEqual(Path(skipped[0][0]), denied)
@@ -67,7 +67,7 @@ class ScannerTests(unittest.TestCase):
     def test_cancelled_scan_does_not_visit_roots(self):
         stopped = threading.Event()
         stopped.set()
-        with patch("scanner.os.scandir", side_effect=AssertionError("Must not traverse")):
+        with patch.object(scanner.os, "scandir", side_effect=AssertionError("Must not traverse")):
             self.assertEqual(list(scanner.discover_files([self.root], stop_event=stopped)), [])
 
     def test_unknown_extensions_and_extensionless_files_are_kept(self):

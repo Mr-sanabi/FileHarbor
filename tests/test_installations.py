@@ -5,7 +5,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-import installations
+from fileharbor import installations
 
 
 def vdf_string(value):
@@ -33,7 +33,7 @@ def epic_fixture(manifests, game, name="An Epic Game", filename="game.item"):
 
 class InstallationTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix=".demo-test-", dir=Path(__file__).parent)
+        self.directory = tempfile.TemporaryDirectory(prefix=".demo-test-", dir=Path(__file__).resolve().parents[1])
         self.root = Path(self.directory.name)
 
     def tearDown(self):

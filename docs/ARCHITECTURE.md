@@ -36,7 +36,7 @@ Svelte interface
     -> SQLite
 ```
 
-The adapter lives in `frontend/src/lib/api.ts`; shared frontend data types live in `types.ts`. `main.py` exposes a thin `DesktopApi` with `get_snapshot`, `get_status`, `start_scan`, `stop_scan`, and `set_quarantine`. `application.py` owns application behavior without importing pywebview. A future host such as Tauri would require its own adapter and Python startup/packaging strategy. Frontend reuse does not make the entire host replacement automatic.
+The adapter lives in `frontend/src/lib/api.ts`. Shared frontend data types live next to it in `types.ts`. `fileharbor/main.py` exposes a thin `DesktopApi` with `get_snapshot`, `get_status`, `start_scan`, `stop_scan`, and `set_quarantine`. `fileharbor/application.py` owns application behavior without importing pywebview. A future host such as Tauri would require its own adapter and Python startup/packaging strategy. Frontend reuse does not make the entire host replacement automatic.
 
 ## Demo implementation
 
@@ -52,7 +52,7 @@ The application waits for an explicit scan action. Native integration tests over
 
 ## Existing storage
 
-`storage.py` remains independent of the UI stack. It provides additive schema migration, batch metadata writes, indexed queries, summaries, quarantine membership, and clean-exit status. Read connections do not rerun initialization. It never opens, moves, or deletes source files. Storage behavior is covered by `test_storage.py`.
+`fileharbor/storage.py` remains independent of the UI stack. It provides additive schema migration, batch metadata writes, indexed queries, summaries, quarantine membership, and clean-exit status. Read connections do not rerun initialization. It never opens, moves, or deletes source files. Storage behavior is covered by `tests/test_storage.py`.
 
 Quarantine is a virtual candidate list. After review, actual deletion should use the Windows Recycle Bin. Full restoration after an unexpected termination is still a requirement to implement; the current storage module only preserves committed data and detects an unclean exit.
 

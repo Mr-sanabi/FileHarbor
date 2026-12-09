@@ -8,6 +8,18 @@ The first working desktop demo connects a real file scanner, SQLite storage, and
 
 Quarantine is a review list: files are never moved or deleted by this demo. Discovery reads filesystem metadata and supported launcher manifests, without opening cataloged file contents. Sending files to the Recycle Bin and complete crash-time recovery are future work.
 
+## Project layout
+
+| Folder | What lives there |
+| --- | --- |
+| `fileharbor/` | Python desktop entry point, scan and quarantine logic, and SQLite storage. |
+| `frontend/` | Svelte interface and the bridge it uses to call Python. |
+| `tests/` | Python unit tests and local test fixtures. |
+| `tools/` | Desktop smoke check, catalog benchmark, and GitHub setup script. |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [known issues](docs/KNOWN_ISSUES.md), and [performance notes](docs/PERFORMANCE.md). |
+
+`data/` holds the local catalog and quarantine database. It is generated at runtime and ignored by Git.
+
 ## Run the demo
 
 Requirements: Windows, Python 3.11+ with SQLite support, Node.js 24 LTS (used for this build), and the Microsoft Edge WebView2 Runtime. pywebview uses the installed WebView2 runtime.
@@ -55,7 +67,7 @@ After updating, restart the desktop window and run a new scan. Existing database
 
 Whole-drive scans locate Steam through its registry/library metadata and Epic through ProgramData manifests. Scoped development scans use metadata under their scan roots. Recognized game roots are measured separately, including games beneath otherwise excluded Program Files directories. Only launcher metadata is opened; game contents are inspected through filesystem metadata. Unknown launchers or unreadable/malformed installation metadata are not universally recognized.
 
-See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for fix coverage and [PERFORMANCE.md](PERFORMANCE.md) for measurements and the code-review route.
+See [KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for fix coverage and [PERFORMANCE.md](docs/PERFORMANCE.md) for measurements and the code-review route.
 
 **Stop scan** cancels discovery while retaining the records found so far for the current session. Closing the window stops the worker before normal-exit cleanup. After a normal exit, only quarantined records are retained; after an unexpected exit, committed catalog records are available and a recovery notice is shown. Automatic continuation of a previously interrupted scan, restoration of the previous UI selection, and recovery of uncommitted batches are not implemented.
 
@@ -96,11 +108,11 @@ Crash recovery is a requirement whose implementation is still being designed.
 
 The selected stack is Python + pywebview for the desktop host and application logic, Svelte + TypeScript for the frontend, and Tailwind CSS for styling. shadcn-svelte may be added when needed. Frontend and Python logic will remain separate, with shell-specific communication isolated for future host changes.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the selected responsibilities, visual direction, current implementation status, and open design work.
+See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the selected responsibilities, visual direction, current implementation status, and open design work.
 
 ## Storage layer
 
-`storage.py` uses Python's standard-library `sqlite3` module. It stores file metadata, not file contents, and never opens, moves, or deletes source files.
+[`fileharbor/storage.py`](fileharbor/storage.py) uses Python's standard-library `sqlite3` module. It stores file metadata, not file contents, and never opens, moves, or deletes source files.
 
 The database contains a `files` table and a singleton `app_state` row for the clean-exit status. Catalog records include id, path, category, byte size, modification timestamp, quarantine mark, entry kind, display name, launcher source, contained-file count, and measurement completeness. Paths are matched by exact text; the scanner supplies consistent paths.
 
@@ -126,7 +138,7 @@ Closing without `finish_session` preserves committed catalog records and leaves 
 Use Python 3.11 or newer with SQLite support:
 
 ```powershell
-python -m unittest -v test_storage
+python -m unittest -v tests.test_storage
 ```
 
 If Python is not on PATH, use the full interpreter path instead of `python`. The checks use synthetic file metadata and temporary databases inside the project directory. They cover batch persistence and rollback, same-name files at different paths, rescans, quarantine operations, summaries, sorting, and exit-state behavior.
@@ -144,17 +156,17 @@ gh auth login --hostname github.com
 From this directory, run:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-repository.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\setup-repository.ps1
 ```
 
-The execution policy option applies to this PowerShell process. The script always uses its own directory as the project root.
+The execution policy option applies to this PowerShell process. The script uses the parent of `tools/` as the project root.
 
 The script creates a local repository on `main`, commits only the four bootstrap files, then creates a **private** repository named `FileHarbor` under the authenticated account and pushes the initial commit. It also checks the resulting visibility. It does not configure branch protection or CI.
 
 Optional parameters:
 
 ```powershell
-.\setup-repository.ps1 -RepositoryName FileHarbor -GitName 'Your Name' -GitEmail 'you@example.com'
+.\tools\setup-repository.ps1 -RepositoryName FileHarbor -GitName 'Your Name' -GitEmail 'you@example.com'
 ```
 
 The Git author identity must be available from existing Git settings or supplied through these parameters. The script writes the chosen identity to this repository's local configuration; it does not change global Git settings. The README title remains the working codename if a different repository name is supplied.

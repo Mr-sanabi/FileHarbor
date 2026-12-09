@@ -4,11 +4,11 @@ import argparse
 import os
 from pathlib import Path
 
-from application import Application
-from scanner import default_exclusions, local_roots
+from .application import Application
+from .scanner import default_exclusions, local_roots
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class DesktopApi:

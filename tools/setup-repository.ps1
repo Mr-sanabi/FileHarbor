@@ -3,9 +3,9 @@
 .SYNOPSIS
 Initializes this project and publishes its bootstrap files to a private GitHub repository.
 .EXAMPLE
-powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-repository.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\setup-repository.ps1
 .EXAMPLE
-.\setup-repository.ps1 -RepositoryName FileHarbor -GitName 'Your Name' -GitEmail 'you@example.com'
+.\tools\setup-repository.ps1 -RepositoryName FileHarbor -GitName 'Your Name' -GitEmail 'you@example.com'
 #>
 [CmdletBinding()]
 param(
@@ -40,13 +40,14 @@ if ($env:GH_HOST -and $env:GH_HOST -ne 'github.com') {
     throw 'This script targets github.com. Run it in a shell without a different GH_HOST setting.'
 }
 
-Push-Location -LiteralPath $PSScriptRoot
+$projectRoot = Split-Path -Parent $PSScriptRoot
+Push-Location -LiteralPath $projectRoot
 try {
     if (Test-Path -LiteralPath '.git') {
         throw 'A local Git repository already exists here. This setup script is for a new repository only; see README.md for recovery steps.'
     }
 
-    $bootstrapFiles = @('README.md', '.gitignore', '.gitattributes', 'setup-repository.ps1')
+    $bootstrapFiles = @('README.md', '.gitignore', '.gitattributes', 'tools/setup-repository.ps1')
     foreach ($file in $bootstrapFiles) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
             throw "Missing bootstrap file: $file"
@@ -78,7 +79,7 @@ try {
     Invoke-Checked -Command 'gh' -Arguments @(
         'repo', 'create', $repository,
         '--private',
-        '--source', $PSScriptRoot,
+        '--source', $projectRoot,
         '--remote', 'origin',
         '--push',
         '--description', 'FileHarbor: a local file catalog and cleanup assistant for Windows.'
