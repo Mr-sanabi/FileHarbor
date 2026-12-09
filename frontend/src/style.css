@@ -126,6 +126,11 @@ select {
   border: 1px solid transparent;
   border-radius: 6px;
   text-align: left;
+  transition: none;
+}
+.navigation button:hover {
+  background: #202427;
+  color: #e0e5e8;
 }
 .navigation button.active {
   background: #252b28;
@@ -326,6 +331,10 @@ h1 {
 .quarantine-stat {
   background: linear-gradient(120deg, #1c2621, #191f1c);
   border-color: #35473c;
+  transition: none;
+}
+.quarantine-stat:hover {
+  border-color: #5a7d66;
 }
 .quarantine-stat .stat-value {
   color: #bdd9c8;
@@ -370,6 +379,9 @@ h2 {
   min-width: 3px;
   flex-basis: 0;
   opacity: 0.86;
+}
+.distribution-bar button:hover {
+  box-shadow: inset 0 -2px #fff9;
 }
 .distribution-legend {
   gap: 8px 17px;
