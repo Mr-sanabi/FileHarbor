@@ -31,6 +31,12 @@
   const total = $derived(snapshot?.overall ?? { file_count: 0, total_bytes: 0 });
   const quarantine = $derived(snapshot?.quarantine ?? { file_count: 0, total_bytes: 0 });
   const filtered = $derived(snapshot?.filtered ?? { file_count: 0, total_bytes: 0 });
+  const rankedCategories = $derived(
+    [...categories].sort((a, b) => categorySize(b.id) - categorySize(a.id)),
+  );
+  const largestCategory = $derived(
+    Math.max(0, ...rankedCategories.map((item) => categorySize(item.id))),
+  );
   const activeCategory = $derived(categories.find((item) => item.id === category));
   const title = $derived(
     view === 'quarantine' ? 'Quarantine' : (activeCategory?.label ?? 'All items'),
@@ -175,6 +181,9 @@
   function categorySize(id: Category) {
     return snapshot?.categories.find((item) => item.category === id)?.total_bytes ?? 0;
   }
+  function categoryBarWidth(id: Category) {
+    return largestCategory > 0 ? `${(categorySize(id) / largestCategory) * 100}%` : '0%';
+  }
   function date(timestamp: number) {
     return dateFormat.format(new Date(timestamp * 1000));
   }
@@ -208,7 +217,7 @@
 <svelte:head><title>{title} — FileHarbor</title></svelte:head>
 
 <div class="workspace">
-  <aside class="sidebar">
+  <header class="topbar">
     <div class="brand flex items-center gap-3">
       <div class="brand-mark">
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -222,53 +231,38 @@
       </div>
       <span>FileHarbor<span class="brand-dot">.</span></span>
     </div>
-    <nav aria-label="Catalog navigation" class="navigation">
+    <nav aria-label="Catalog navigation" class="view-navigation">
       <button
         class:active={view === 'catalog' && !category}
         aria-current={view === 'catalog' && !category ? 'page' : undefined}
         onclick={() => navigate('catalog')}
       >
-        <Icon name="grid" /><span>All items</span><span class="nav-count">
-          {total.file_count.toLocaleString('en-US')}
-        </span>
+        <Icon name="grid" size={17} />All items
+      </button>
+      <button
+        class:active={view === 'catalog' && category === 'folders'}
+        aria-current={view === 'catalog' && category === 'folders' ? 'page' : undefined}
+        onclick={() => navigate('catalog', 'folders')}
+      >
+        <Icon name="folder" size={17} />Folders
       </button>
       <button
         class:active={view === 'quarantine'}
         aria-current={view === 'quarantine' ? 'page' : undefined}
         onclick={() => navigate('quarantine')}
       >
-        <Icon name="shield" /><span>Quarantine</span>
-        <span class="nav-count" title={formatBytes(quarantine.total_bytes)}>
-          {quarantine.file_count.toLocaleString('en-US')}
-        </span>
+        <Icon name="shield" size={17} />Quarantine
+        {#if quarantine.file_count}
+          <span class="nav-count" title={formatBytes(quarantine.total_bytes)}>
+            {quarantine.file_count.toLocaleString('en-US')}
+          </span>
+        {/if}
       </button>
-      <div class="nav-directory">
-        <p class="nav-caption">Categories</p>
-        {#each categories as item}
-          <button
-            class:active={view === 'catalog' && category === item.id}
-            aria-current={view === 'catalog' && category === item.id ? 'page' : undefined}
-            onclick={() => navigate('catalog', item.id)}
-          >
-            <span class="category-icon" style:color={item.color}>
-              <Icon name={item.icon} size={17} />
-            </span>
-            <span>{item.label}</span><span class="nav-count">
-              {categoryCount(item.id).toLocaleString('en-US')}
-            </span>
-          </button>
-        {/each}
-      </div>
     </nav>
+  </header>
 
-    <div class="device flex items-center gap-2" title={snapshot?.roots.join('\n') ?? 'Local files'}>
-      <Icon name="drive" size={16} /><span>This computer</span>
-    </div>
-  </aside>
-
-  <main>
-    <header class="topbar flex items-center justify-between">
-      <h1>{title}</h1>
+  <div class="scan-overview">
+    <div class="scan-control">
       <button
         class="primary-button flex items-center gap-2"
         onclick={scan}
@@ -284,8 +278,74 @@
             ? 'Scan again'
             : 'Scan computer'}
       </button>
-    </header>
+    </div>
+    <div class="scan-state">
+      <span class="status-dot" class:scanning></span>
+      <div>
+        <strong role="status">{statusLabel}</strong>
+        {#if snapshot && snapshot.scan.discovered > 0}<span class="status-detail">
+            · {snapshot.scan.discovered.toLocaleString('en-US')} discovered this scan
+          </span>{/if}
+      </div>
+    </div>
+    <section class="distribution" aria-label="File size distribution">
+      <div class="distribution-heading">
+        <h2>Cataloged space</h2>
+        <p class="catalog-summary">
+          <strong class="stat-value">{formatBytes(total.total_bytes)}</strong>
+          <span aria-hidden="true">·</span>
+          <span>
+            <span class="stat-value">{total.file_count.toLocaleString('en-US')}</span> items
+          </span>
+        </p>
+      </div>
+      <div class="distribution-bar" role="group" aria-label="Space by category">
+        {#each categories as item}
+          {#if categorySize(item.id) > 0}
+            <button
+              type="button"
+              style:background={item.color}
+              style:flex-grow={categorySize(item.id)}
+              title={`${item.label}: ${formatBytes(categorySize(item.id))}`}
+              aria-label={`View ${item.label}, ${formatBytes(categorySize(item.id))}`}
+              onclick={() => navigate('catalog', item.id)}
+            ></button>
+          {/if}
+        {/each}
+      </div>
+    </section>
+  </div>
 
+  <aside class="sidebar">
+    <h2>Categories by size</h2>
+    <nav aria-label="File categories" class="navigation">
+      {#each rankedCategories as item (item.id)}
+        <button
+          class:active={view === 'catalog' && category === item.id}
+          aria-current={view === 'catalog' && category === item.id ? 'page' : undefined}
+          onclick={() => navigate('catalog', item.id)}
+          aria-label={`${item.label}, ${formatBytes(categorySize(item.id))}, ${categoryCount(item.id).toLocaleString('en-US')} items`}
+        >
+          <span class="category-icon" style:color={item.color}>
+            <Icon name={item.icon} size={19} />
+          </span>
+          <span class="category-detail">
+            <span>{item.label}</span>
+            <span class="category-track" aria-hidden="true">
+              <span
+                class="category-fill"
+                style:background={item.color}
+                style:width={categoryBarWidth(item.id)}
+              ></span>
+            </span>
+          </span>
+          <span class="category-size">{formatBytes(categorySize(item.id))}</span>
+        </button>
+      {/each}
+    </nav>
+  </aside>
+
+  <main>
     <div class="main-content">
       {#if error || snapshot?.scan.error}
         <div class="notice error-notice flex items-center gap-3" role="alert">
@@ -310,79 +370,37 @@
         </div>
       {/if}
 
-      <section class="distribution" aria-label="File size distribution">
-        <div class="distribution-heading">
-          <h2>Cataloged space</h2>
-          <p class="catalog-summary">
-            <strong class="stat-value">{formatBytes(total.total_bytes)}</strong>
-            <span aria-hidden="true">·</span>
-            <span>
-              <span class="stat-value">{total.file_count.toLocaleString('en-US')}</span> items
+      <div class="results-heading">
+        <div class="results-context">
+          <h1>{title}</h1>
+          {#if category || view === 'quarantine'}
+            <span class="results-total" aria-label="Total size">
+              {formatBytes(filtered.total_bytes)}
             </span>
-          </p>
+          {/if}
         </div>
-        <div class="distribution-bar" role="group" aria-label="Space by category">
-          {#each categories as item}
-            {#if categorySize(item.id) > 0}
-              <button
-                type="button"
-                style:background={item.color}
-                style:flex-grow={categorySize(item.id)}
-                title={`${item.label}: ${formatBytes(categorySize(item.id))}`}
-                aria-label={`View ${item.label}, ${formatBytes(categorySize(item.id))}`}
-                onclick={() => navigate('catalog', item.id)}
-              ></button>
-            {/if}
-          {/each}
+        <div class="sort-control flex items-center gap-2">
+          <span>Sort by</span><select
+            aria-label="Sort items"
+            value={sort}
+            onchange={(event) => {
+              sort = event.currentTarget.value;
+              changeSort();
+            }}
+            disabled={loading}
+          >
+            <option value="size-desc">Size: largest first</option><option value="size-asc">
+              Size: smallest first
+            </option><option value="date-desc">Modified: newest first</option><option
+              value="date-asc"
+            >
+              Modified: oldest first
+            </option><option value="name-asc">Path: A to Z</option>
+          </select><Icon name="down" size={13} />
         </div>
-        <div class="distribution-legend flex flex-wrap items-center">
-          {#each categories as item}
-            {#if categoryCount(item.id) > 0}
-              <button
-                onclick={() => navigate('catalog', item.id)}
-                class:active={view === 'catalog' && category === item.id}
-              >
-                <span class="legend-dot" style:background={item.color}></span>{item.label}<span
-                  class="legend-size"
-                >
-                  {formatBytes(categorySize(item.id))}
-                </span>
-              </button>
-            {/if}
-          {/each}
-        </div>
-      </section>
+      </div>
 
       <section class="file-panel" aria-label="Files">
-        <div class="table-toolbar flex items-center justify-between">
-          <div class="flex items-center gap-2">
-            <span class="filtered-count">
-              {filtered.file_count.toLocaleString('en-US')}
-              {filtered.file_count === 1 ? 'item' : 'items'}
-            </span>
-            <span class="filtered-size">{formatBytes(filtered.total_bytes)}</span>
-          </div>
-          <div class="sort-control flex items-center gap-2">
-            <span>Sort by</span><select
-              aria-label="Sort items"
-              value={sort}
-              onchange={(event) => {
-                sort = event.currentTarget.value;
-                changeSort();
-              }}
-              disabled={loading}
-            >
-              <option value="size-desc">Size: largest first</option><option value="size-asc">
-                Size: smallest first
-              </option><option value="date-desc">Modified: newest first</option><option
-                value="date-asc"
-              >
-                Modified: oldest first
-              </option><option value="name-asc">Path: A to Z</option>
-            </select><Icon name="down" size={13} />
-          </div>
-        </div>
-
         {#if view === 'quarantine'}
           <div class="quarantine-note flex items-center gap-2">
             <Icon name="shield" size={15} /><span>
@@ -604,21 +622,20 @@
           </div>
         </footer>
       </section>
-
-      <footer class="status-bar flex items-center justify-between" aria-label="Scan status">
-        <span class="flex items-center gap-2">
-          <span class="status-dot" class:scanning></span><span role="status">
-            {statusLabel}
-          </span>{#if snapshot && snapshot.scan.discovered > 0}<span class="status-detail">
-              · {snapshot.scan.discovered.toLocaleString('en-US')} discovered this scan
-            </span>{/if}
-        </span>
-        {#if snapshot?.scan.skipped}
-          <span class="skipped-count">
-            {snapshot.scan.skipped.toLocaleString('en-US')} paths skipped
-          </span>
-        {/if}
-      </footer>
     </div>
   </main>
+  <footer class="status-bar flex items-center justify-between" aria-label="Scan summary">
+    <span class="flex items-center gap-2">
+      <span class="status-dot" class:scanning></span><span>
+        {statusLabel}
+      </span>{#if snapshot && snapshot.scan.discovered > 0}<span class="status-detail">
+          · {snapshot.scan.discovered.toLocaleString('en-US')} discovered this scan
+        </span>{/if}
+    </span>
+    {#if snapshot?.scan.skipped}
+      <span class="skipped-count">
+        {snapshot.scan.skipped.toLocaleString('en-US')} paths skipped
+      </span>
+    {/if}
+  </footer>
 </div>
