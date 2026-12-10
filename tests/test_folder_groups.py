@@ -4,6 +4,7 @@ import unittest
 
 from fileharbor import storage
 from fileharbor.application import Application
+from tests.test_installations import steam_fixture
 
 
 class FolderGroupTests(unittest.TestCase):
@@ -19,8 +20,15 @@ class FolderGroupTests(unittest.TestCase):
             (nested / "notes.txt").write_bytes(b"notes!")
             (downloads / "setup.exe").write_bytes(b"exe")
             (root / "plain.txt").write_bytes(b"log!")
+            packs = root / "Fortnite" / "FortniteGame" / "Content" / "Paks"
+            packs.mkdir(parents=True)
+            (packs / "chunk.ucas").write_bytes(b"pack")
+            steam_fixture(root / "Steam")
+            downloading = root / "Steam" / "steamapps" / "downloading" / "271590"
+            downloading.mkdir(parents=True)
+            (downloading / "dlc.rpf").write_bytes(b"download")
             database = Path(directory) / "catalog.sqlite3"
-            app = Application(database, [root], folder_roots=[downloads])
+            app = Application(database, [root], folder_roots=[root, downloads])
             try:
                 connection = storage.connect_database(database)
                 try:
@@ -36,11 +44,14 @@ class FolderGroupTests(unittest.TestCase):
                 snapshot = app.get_snapshot()
                 self.assertEqual(snapshot["scan"]["phase"], "completed")
                 rows = {Path(row["path"]).name: row for row in snapshot["files"]}
-                self.assertEqual(set(rows), {"Project", "setup.exe", "plain.txt"})
+                self.assertEqual(set(rows), {"Project", "setup.exe", "plain.txt", "Fortnite", "Steam", "GameFolder"})
+                self.assertEqual(rows["Fortnite"]["size_bytes"], 4)
+                self.assertEqual(rows["Steam"]["size_bytes"], 8)
+                self.assertEqual(rows["GameFolder"]["entry_kind"], "installation")
                 folder = rows["Project"]
                 self.assertEqual((folder["entry_kind"], folder["size_bytes"], folder["contained_files"]),
                                  ("folder", 11, 2))
-                self.assertEqual(snapshot["overall"]["total_bytes"], 18)
+                self.assertEqual(snapshot["overall"]["total_bytes"], 39)
                 self.assertEqual(app.get_snapshot({"category": "images"})["files"], [])
                 quarantine = app.get_snapshot({"view": "quarantine"})["files"]
                 self.assertEqual([row["path"] for row in quarantine], [str(marked)])

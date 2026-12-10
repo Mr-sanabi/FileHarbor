@@ -27,7 +27,7 @@ def user_collection_roots():
                         defaults[name] = Path(os.path.expandvars(value))
         except OSError:
             pass
-    return list(defaults.values())
+    return [*defaults.values(), Path.home(), Path.home().parent]
 
 
 class FolderGroups:

@@ -55,7 +55,8 @@ def main():
 
     roots = args.scan_root if args.scan_root else local_roots()
     application = Application(
-        args.database, roots, default_exclusions(roots, ROOT), folder_roots=user_collection_roots(),
+        args.database, roots, default_exclusions(roots, ROOT),
+        folder_roots=[*roots, *user_collection_roots()],
     )
     try:
         window = webview.create_window(

@@ -61,7 +61,7 @@ This disables WebView2 GPU acceleration for that launch only, preserving existin
 
 ### Folders are whole catalog items
 
-On Windows, FileHarbor groups subfolders directly inside Downloads, Desktop, and Documents. For example, `Downloads\Project\Assets\image.png` contributes to the `Project` row, while `Downloads\setup.exe` remains a separate file. Folder sizes sum the ordinary files found by the scan. Recognized games remain separate and do not count twice. The Modified column shows the newest cataloged file's modification date within a folder.
+On Windows, FileHarbor groups ordinary folders at the top level of scanned drives and directly inside collections such as Downloads, Desktop, and Documents. Windows system exclusions still apply. For example, `Downloads\Project\Assets\image.png` contributes to the `Project` row, while `Downloads\setup.exe` remains a separate file. Folder sizes sum the ordinary files found by the scan. Recognized games remain separate and do not count twice. The Modified column shows the newest cataloged file's modification date within a folder.
 
 Find these rows in **All items** and **Folders** after a new scan. Folder rows are informational. Existing marks on their files stay in **Quarantine**.
 
