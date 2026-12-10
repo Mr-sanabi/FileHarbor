@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from .application import Application
+from .folder_groups import user_collection_roots
 from .scanner import default_exclusions, local_roots
 
 
@@ -25,9 +26,6 @@ class DesktopApi:
 
     def get_status(self):
         return self._application.get_status()
-
-    def get_tree_children(self, parent=None):
-        return self._application.get_tree_children(parent)
 
     def stop_scan(self):
         return self._application.stop_scan()
@@ -56,7 +54,9 @@ def main():
     import webview
 
     roots = args.scan_root if args.scan_root else local_roots()
-    application = Application(args.database, roots, default_exclusions(roots, ROOT))
+    application = Application(
+        args.database, roots, default_exclusions(roots, ROOT), folder_roots=user_collection_roots(),
+    )
     try:
         window = webview.create_window(
             "FileHarbor", str(entrypoint), js_api=DesktopApi(application),

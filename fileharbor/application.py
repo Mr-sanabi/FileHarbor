@@ -4,7 +4,7 @@ from pathlib import Path
 import threading
 import time
 
-from . import file_tree, installations, scanner, storage
+from . import folder_groups, installations, scanner, storage
 
 
 PAGE_SIZE = 200
@@ -14,11 +14,12 @@ BATCH_SIZE = 1000
 class Application:
     """Own one session and scanner; open SQLite connections in their own thread."""
 
-    def __init__(self, database_path, roots, exclusions=()):
+    def __init__(self, database_path, roots, exclusions=(), *, folder_roots=()):
         self._database_path = Path(database_path)
         self._database_path.parent.mkdir(parents=True, exist_ok=True)
         self._roots = [str(Path(root).absolute()) for root in roots]
         self._exclusions = list(exclusions)
+        self._folder_roots = list(folder_roots)
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._worker = None
@@ -78,20 +79,6 @@ class Application:
             "cleared_component_marks": self._cleared_component_marks,
         }
 
-    def get_tree_children(self, parent=None):
-        roots = [Path(root) for root in self._roots]
-        if parent is not None:
-            directory = Path(parent)
-            if ".." in directory.parts or not any(directory.is_relative_to(root) for root in roots):
-                raise ValueError("Folder is outside the catalog roots.")
-        connection = storage.connect_database(self._database_path)
-        try:
-            if parent is not None:
-                return file_tree.children(connection, directory)
-            return file_tree.catalog_roots(connection, roots)
-        finally:
-            connection.close()
-
     def get_status(self):
         """Cheap progress check; unchanged data does not reload the file table."""
         with self._lock:
@@ -133,16 +120,19 @@ class Application:
                 raise RuntimeError("The application is closing.")
             connection = storage.connect_database(self._database_path)
             try:
-                if expected_paths is not None and file_ids:
+                if file_ids:
                     placeholders = ",".join("?" for _ in file_ids)
-                    current = {str(row["id"]): row["path"] for row in connection.execute(
-                        f"SELECT id, path FROM files WHERE id IN ({placeholders})", file_ids
-                    )}
-                    if not isinstance(expected_paths, dict) or any(
+                    rows = connection.execute(
+                        f"SELECT id, path, entry_kind FROM files WHERE id IN ({placeholders})", file_ids
+                    ).fetchall()
+                    if any(row["entry_kind"] == "folder" for row in rows):
+                        raise ValueError("Folders cannot be marked for quarantine.")
+                    current = {str(row["id"]): row["path"] for row in rows}
+                    if expected_paths is not None and (not isinstance(expected_paths, dict) or any(
                         not isinstance(expected_paths.get(str(file_id)), str)
                         or current.get(str(file_id)) != expected_paths[str(file_id)]
                         for file_id in file_ids
-                    ):
+                    )):
                         raise ValueError("The selected items changed. Refresh and select them again.")
                 storage.set_quarantine(connection, file_ids, quarantined)
                 self._revision += 1
@@ -168,6 +158,12 @@ class Application:
                 )
                 self._revision += 1
             batch = []
+            groups = folder_groups.FolderGroups(self._folder_roots)
+
+            def on_skip(path, reason):
+                groups.note_skip(path)
+                self._on_skip(path, reason)
+
             last_flush = time.monotonic()
             protected = [game.path for game in games]
             for game in games:
@@ -176,8 +172,10 @@ class Application:
                     if game.source == "Steam":
                         protected.append(game.manifest.parent / "libraryfolders.vdf")
             for record in scanner.discover_files(
-                self._roots, self._exclusions + protected, self._stop, self._on_skip
+                self._roots, self._exclusions + protected, self._stop, on_skip
             ):
+                if groups.add(record):
+                    continue
                 batch.append(record)
                 if len(batch) >= BATCH_SIZE or time.monotonic() - last_flush >= 0.3:
                     self._save_batch(connection, batch)
@@ -186,6 +184,12 @@ class Application:
             if batch:
                 self._save_batch(connection, batch)
                 batch = []
+            if groups.records:
+                marked = connection.execute(
+                    "SELECT id, path FROM files WHERE in_quarantine = 1 AND entry_kind = 'file'"
+                )
+                covered = [row["id"] for row in marked if groups.folder_for(row["path"]) in groups.records]
+                self._save_batch(connection, list(groups.summaries(self._stop.is_set())), covered)
             for game in games:
                 if self._stop.is_set():
                     break
@@ -209,9 +213,9 @@ class Application:
             if connection is not None:
                 connection.close()
 
-    def _save_batch(self, connection, batch):
+    def _save_batch(self, connection, batch, covered=()):
         with self._lock:
-            storage.save_files(connection, batch)
+            storage.save_files(connection, batch, covered)
             self._progress["discovered"] += len(batch)
             self._revision += 1
 

@@ -34,9 +34,6 @@ export const api = {
   async startScan() {
     return (await bridge()).start_scan();
   },
-  async treeChildren(parent: string | null) {
-    return (await bridge()).get_tree_children(parent);
-  },
   async stopScan() {
     return (await bridge()).stop_scan();
   },

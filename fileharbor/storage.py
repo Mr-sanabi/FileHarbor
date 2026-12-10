@@ -69,6 +69,7 @@ def open_database(database_path):
                 "source": "TEXT NOT NULL DEFAULT ''",
                 "contained_files": "INTEGER NOT NULL DEFAULT 1 CHECK(contained_files >= 0)",
                 "measurement_complete": "INTEGER NOT NULL DEFAULT 1 CHECK(measurement_complete IN (0, 1))",
+                "covered_by_folder": "INTEGER NOT NULL DEFAULT 0 CHECK(covered_by_folder IN (0, 1))",
             }
             for name, definition in additions.items():
                 if name not in columns:
@@ -119,7 +120,7 @@ def _file_values(files):
         )
 
 
-def save_files(connection, files):
+def save_files(connection, files, covered=()):
     """Save one batch of file dictionaries in a single transaction.
 
     Required keys: path, category, size_bytes, modified_at. Paths may be strings
@@ -140,9 +141,15 @@ def save_files(connection, files):
                 display_name = excluded.display_name,
                 source = excluded.source,
                 contained_files = excluded.contained_files,
-                measurement_complete = excluded.measurement_complete
+                measurement_complete = excluded.measurement_complete,
+                covered_by_folder = 0
+            WHERE files.in_quarantine = 0 OR excluded.entry_kind <> 'folder'
             """,
             _file_values(files),
+        )
+        connection.executemany(
+            "UPDATE files SET covered_by_folder = 1 WHERE id = ?",
+            ((file_id,) for file_id in covered),
         )
 
 
@@ -154,7 +161,7 @@ def set_quarantine(connection, file_ids, quarantined=True):
     values = ((int(quarantined), file_id) for file_id in file_ids)
     with connection:
         connection.executemany(
-            "UPDATE files SET in_quarantine = ? WHERE id = ?", values
+            "UPDATE files SET in_quarantine = ? WHERE id = ? AND entry_kind <> 'folder'", values
         )
 
 
@@ -166,6 +173,8 @@ def _file_filter(category, quarantine_only):
         parameters.append(category)
     if quarantine_only:
         conditions.append("in_quarantine = 1")
+    else:
+        conditions.append("covered_by_folder = 0")
     where = " WHERE " + " AND ".join(conditions) if conditions else ""
     return where, parameters
 
@@ -208,16 +217,6 @@ def get_files(
     return [dict(row) for row in connection.execute(query, parameters)]
 
 
-def tree_records(connection, directory_prefix):
-    """Read only the fields needed to summarize a catalog branch."""
-    escaped = directory_prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_")
-    return connection.execute(
-        "SELECT path, size_bytes, entry_kind, display_name, measurement_complete "
-        "FROM files WHERE path LIKE ? ESCAPE '!'",
-        (escaped + "%",),
-    )
-
-
 def get_summary(connection, *, category=None, quarantine_only=False):
     """Return file_count and total_bytes, including zeros for an empty selection."""
     where, parameters = _file_filter(category, quarantine_only)
@@ -244,13 +243,14 @@ def clear_catalog(connection):
     """Discard old scan records while preserving quarantine and session status."""
     with connection:
         connection.execute("DELETE FROM files WHERE in_quarantine = 0")
+        connection.execute("UPDATE files SET covered_by_folder = 0 WHERE covered_by_folder = 1")
 
 
 def get_categories(connection):
     """Return counts and byte totals grouped by category."""
     rows = connection.execute(
         "SELECT category, COUNT(*) AS file_count, SUM(size_bytes) AS total_bytes "
-        "FROM files GROUP BY category ORDER BY total_bytes DESC, category ASC"
+        "FROM files WHERE covered_by_folder = 0 GROUP BY category ORDER BY total_bytes DESC, category ASC"
     )
     return [dict(row) for row in rows]
 

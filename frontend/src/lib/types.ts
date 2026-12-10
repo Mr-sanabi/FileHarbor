@@ -1,5 +1,6 @@
 export type Category =
   | 'games'
+  | 'folders'
   | 'archives'
   | 'documents'
   | 'images'
@@ -18,7 +19,7 @@ export interface FileRecord {
   size_bytes: number;
   modified_at: number;
   in_quarantine: number;
-  entry_kind: 'file' | 'installation';
+  entry_kind: 'file' | 'installation' | 'folder';
   display_name: string;
   source: string;
   contained_files: number;
@@ -60,18 +61,9 @@ export interface Snapshot {
   recovered: boolean;
 }
 
-export interface TreeNode {
-  path: string;
-  name: string;
-  kind: 'folder' | 'file' | 'installation';
-  size_bytes: number;
-  complete: boolean;
-}
-
 export interface DesktopBridge {
   get_snapshot(options: CatalogOptions): Promise<Snapshot>;
   get_status(): Promise<Pick<Snapshot, 'revision' | 'scan'>>;
-  get_tree_children(parent: string | null): Promise<TreeNode[]>;
   start_scan(): Promise<{ started: boolean }>;
   stop_scan(): Promise<{ stopping: boolean }>;
   set_quarantine(
@@ -83,6 +75,7 @@ export interface DesktopBridge {
 
 export const categories: { id: Category; label: string; color: string; icon: string }[] = [
   { id: 'games', label: 'Games', color: '#b0c9a1', icon: 'game' },
+  { id: 'folders', label: 'Folders', color: '#aabac7', icon: 'folder' },
   { id: 'archives', label: 'Archives', color: '#b7a4ec', icon: 'archive' },
   { id: 'documents', label: 'Documents', color: '#8faee2', icon: 'document' },
   { id: 'images', label: 'Images', color: '#d3a27c', icon: 'image' },

@@ -59,9 +59,11 @@ This disables WebView2 GPU acceleration for that launch only, preserving existin
 4. Select rows and choose **Add to quarantine**. One selection is saved as one operation.
 5. Open **Quarantine** to review the selection and remove marks if needed.
 
-### Browse the file tree
+### Folders are whole catalog items
 
-Open **File tree** after a scan to browse the original directory hierarchy. Expand a folder to see its immediate children. Folder sizes add up cataloged items beneath them, and recognized games stay whole. Empty and skipped directories have no catalog records. Use the regular catalog to mark items for quarantine.
+On Windows, FileHarbor groups subfolders directly inside Downloads, Desktop, and Documents. For example, `Downloads\Project\Assets\image.png` contributes to the `Project` row, while `Downloads\setup.exe` remains a separate file. Folder sizes sum the ordinary files found by the scan. Recognized games remain separate and do not count twice. The Modified column shows the newest cataloged file's modification date within a folder.
+
+Find these rows in **All items** and **Folders** after a new scan. Folder rows are informational. Existing marks on their files stay in **Quarantine**.
 
 ### Games are whole catalog items
 

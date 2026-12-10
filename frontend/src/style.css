@@ -581,6 +581,9 @@ input[type='checkbox'] {
 .file-name:hover {
   color: #ebf3ee;
 }
+.file-name:disabled {
+  opacity: 1;
+}
 .file-path {
   margin: 4px 0 0;
   color: #7a8a94;
