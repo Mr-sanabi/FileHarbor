@@ -59,6 +59,10 @@ This disables WebView2 GPU acceleration for that launch only, preserving existin
 4. Select rows and choose **Add to quarantine**. One selection is saved as one operation.
 5. Open **Quarantine** to review the selection and remove marks if needed.
 
+### Browse the file tree
+
+Open **File tree** after a scan to browse the original directory hierarchy. Expand a folder to see its immediate children. Folder sizes add up cataloged items beneath them, and recognized games stay whole. Empty and skipped directories have no catalog records. Use the regular catalog to mark items for quarantine.
+
 ### Games are whole catalog items
 
 Recognized Steam and Epic Games installations appear once in **Games**, with the launcher, total measured size, and number of contained files. Their component files are not separate cleanup candidates. An incomplete size measurement is labeled. Catalog counts refer to items: a game is one item regardless of how many files it contains.
@@ -91,7 +95,7 @@ Set-Location ..
 .\.venv\Scripts\python.exe tools\smoke_desktop.py
 ```
 
-The 37 unit tests use temporary data inside this project. The desktop smoke check exercises 26 scenarios through a real window: live updates, pagination/scroll behavior, Steam/Epic groups, quarantine, sorting, compact layout and shutdown. It uses generated fixtures, closes itself, and has a 75-second watchdog. Fixture presence and sizes are checked; metadata-only traversal is checked separately. Screenshots/results are saved under `.cache/`.
+The 38 unit tests use temporary data inside this project. The desktop smoke check exercises 26 scenarios through a real window: live updates, pagination/scroll behavior, Steam/Epic groups, quarantine, sorting, compact layout and shutdown. It uses generated fixtures, closes itself, and has a 75-second watchdog. Fixture presence and sizes are checked; metadata-only traversal is checked separately. Screenshots/results are saved under `.cache/`.
 
 ## Planned behavior
 

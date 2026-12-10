@@ -60,9 +60,18 @@ export interface Snapshot {
   recovered: boolean;
 }
 
+export interface TreeNode {
+  path: string;
+  name: string;
+  kind: 'folder' | 'file' | 'installation';
+  size_bytes: number;
+  complete: boolean;
+}
+
 export interface DesktopBridge {
   get_snapshot(options: CatalogOptions): Promise<Snapshot>;
   get_status(): Promise<Pick<Snapshot, 'revision' | 'scan'>>;
+  get_tree_children(parent: string | null): Promise<TreeNode[]>;
   start_scan(): Promise<{ started: boolean }>;
   stop_scan(): Promise<{ stopping: boolean }>;
   set_quarantine(

@@ -208,6 +208,16 @@ def get_files(
     return [dict(row) for row in connection.execute(query, parameters)]
 
 
+def tree_records(connection, directory_prefix):
+    """Read only the fields needed to summarize a catalog branch."""
+    escaped = directory_prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    return connection.execute(
+        "SELECT path, size_bytes, entry_kind, display_name, measurement_complete "
+        "FROM files WHERE path LIKE ? ESCAPE '!'",
+        (escaped + "%",),
+    )
+
+
 def get_summary(connection, *, category=None, quarantine_only=False):
     """Return file_count and total_bytes, including zeros for an empty selection."""
     where, parameters = _file_filter(category, quarantine_only)

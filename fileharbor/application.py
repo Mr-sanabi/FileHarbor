@@ -4,7 +4,7 @@ from pathlib import Path
 import threading
 import time
 
-from . import installations, scanner, storage
+from . import file_tree, installations, scanner, storage
 
 
 PAGE_SIZE = 200
@@ -77,6 +77,20 @@ class Application:
             "roots": list(self._roots), "recovered": self._recovered,
             "cleared_component_marks": self._cleared_component_marks,
         }
+
+    def get_tree_children(self, parent=None):
+        roots = [Path(root) for root in self._roots]
+        if parent is not None:
+            directory = Path(parent)
+            if ".." in directory.parts or not any(directory.is_relative_to(root) for root in roots):
+                raise ValueError("Folder is outside the catalog roots.")
+        connection = storage.connect_database(self._database_path)
+        try:
+            if parent is not None:
+                return file_tree.children(connection, directory)
+            return file_tree.catalog_roots(connection, roots)
+        finally:
+            connection.close()
 
     def get_status(self):
         """Cheap progress check; unchanged data does not reload the file table."""

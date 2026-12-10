@@ -26,6 +26,9 @@ class DesktopApi:
     def get_status(self):
         return self._application.get_status()
 
+    def get_tree_children(self, parent=None):
+        return self._application.get_tree_children(parent)
+
     def stop_scan(self):
         return self._application.stop_scan()
 
