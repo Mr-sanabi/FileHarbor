@@ -10,6 +10,39 @@ from .scanner import default_exclusions, local_roots
 
 
 ROOT = Path(__file__).resolve().parents[1]
+MIN_WINDOW_SIZE = (960, 640)
+
+
+def expose_window_controls(window):
+    """Keep window actions in the desktop host and run the normal close callback."""
+    window.state.maximized = False
+
+    def maximized():
+        window.state.maximized = True
+
+    def restored():
+        window.state.maximized = False
+
+    def window_action(action):
+        if action == "minimize":
+            window.minimize()
+        elif action == "toggle-maximize":
+            if window.state.maximized:
+                window.restore()
+            else:
+                window.maximize()
+        elif action == "close":
+            window.destroy()
+        else:
+            raise ValueError("Unknown window action")
+
+    def resize_window(width, height):
+        if not window.state.maximized:
+            window.resize(max(MIN_WINDOW_SIZE[0], int(width)), max(MIN_WINDOW_SIZE[1], int(height)))
+
+    window.events.maximized += maximized
+    window.events.restored += restored
+    window.expose(window_action, resize_window)
 
 
 class DesktopApi:
@@ -61,9 +94,11 @@ def main():
     try:
         window = webview.create_window(
             "FileHarbor", str(entrypoint), js_api=DesktopApi(application),
-            width=1320, height=860, min_size=(960, 640), background_color="#111315",
+            width=1320, height=860, min_size=MIN_WINDOW_SIZE, background_color="#111315",
+            frameless=True, easy_drag=False,
         )
         window.events.closing += application.close
+        expose_window_controls(window)
         # Different browser flags cannot share a running WebView2 profile.
         profile = "webview-software" if args.software_rendering else "webview"
         webview.start(gui="edgechromium", http_server=True, debug=args.debug,

@@ -43,6 +43,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start-demo.ps1
 
 The dependencies and frontend build are already prepared in the current development checkout. A fresh clone needs the setup commands above. Python dependency versions are listed in `requirements.txt`; the frontend has a committed npm lockfile. TypeScript 6.0.3 is pinned for compatibility with the current Svelte checker.
 
+### Run the terminal workspace
+
+Open Windows Terminal and run this from the project directory with Python 3.11 or newer:
+
+```powershell
+.\.venv\Scripts\python.exe -m fileharbor.terminal
+```
+
+The workspace opens in the current terminal. Use ↑ and ↓ to select **Scan computer**, **Stop scan**, or **Exit**, and press Enter to run the selected command. The chart and catalog preview update as scan results become available. This mode uses only the Python standard library.
+
+The terminal and graphical modes use the same local catalog. Close one before opening the other. To scan a specific directory with a separate database, pass `--scan-root` and `--database`:
+
+```powershell
+.\.venv\Scripts\python.exe -m fileharbor.terminal --scan-root 'D:\path\to\fixtures' --database '.\.cache\terminal-test.sqlite3'
+```
+
+### Diagnose graphical performance
+
 For diagnosing intermittent brightness/pointer-smoothness issues, close the app and compare a normal launch with:
 
 ```powershell

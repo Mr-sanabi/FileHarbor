@@ -62,6 +62,8 @@ export interface Snapshot {
 }
 
 export interface DesktopBridge {
+  window_action(action: 'minimize' | 'toggle-maximize' | 'close'): Promise<void>;
+  resize_window(width: number, height: number): Promise<void>;
   get_snapshot(options: CatalogOptions): Promise<Snapshot>;
   get_status(): Promise<Pick<Snapshot, 'revision' | 'scan'>>;
   start_scan(): Promise<{ started: boolean }>;

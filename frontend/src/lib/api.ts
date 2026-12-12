@@ -3,7 +3,7 @@ import type { CatalogOptions, DesktopBridge } from './types';
 
 declare global {
   interface Window {
-    pywebview?: { api: DesktopBridge };
+    pywebview?: { api: DesktopBridge; state: EventTarget & { maximized?: boolean } };
   }
 }
 
@@ -25,6 +25,21 @@ async function bridge(): Promise<DesktopBridge> {
 }
 
 export const api = {
+  async windowAction(action: Parameters<DesktopBridge['window_action']>[0]) {
+    return (await bridge()).window_action(action);
+  },
+  async resizeWindow(width: number, height: number) {
+    return (await bridge()).resize_window(width, height);
+  },
+  async observeWindowMaximized(update: (maximized: boolean) => void) {
+    await bridge();
+    const state = window.pywebview?.state;
+    if (!state) return;
+    const listener = () => update(state.maximized === true);
+    state.addEventListener('change', listener);
+    listener();
+    return () => state.removeEventListener('change', listener);
+  },
   async status() {
     return (await bridge()).get_status();
   },
