@@ -1,8 +1,10 @@
 """FileHarbor desktop launcher. Build frontend/ before launching."""
 
 import argparse
+from contextlib import ExitStack
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .application import Application
 from .folder_groups import user_collection_roots
@@ -70,7 +72,7 @@ class DesktopApi:
 def main():
     parser = argparse.ArgumentParser(description="FileHarbor desktop demo")
     parser.add_argument("--scan-root", action="append", type=Path, help="Override scan roots for local development/testing; repeat for multiple roots.")
-    parser.add_argument("--database", type=Path, default=ROOT / "data" / "catalog.sqlite3")
+    parser.add_argument("--database", type=Path, help="Override the temporary GUI catalog.")
     parser.add_argument("--debug", action="store_true", help="Enable webview developer tools.")
     parser.add_argument("--software-rendering", action="store_true",
                         help="Diagnostic only: disable WebView2 GPU acceleration for this process.")
@@ -86,16 +88,25 @@ def main():
         print("FileHarbor: software rendering diagnostic enabled for this launch.", flush=True)
     import webview
 
+    with ExitStack() as stack:
+        database = args.database
+        if database is None:
+            directory = stack.enter_context(TemporaryDirectory(prefix="fileharbor-gui-"))
+            database = Path(directory) / "catalog.sqlite3"
+        run_window(webview, entrypoint, args, database)
+
+
+def run_window(webview, entrypoint, args, database):
     roots = args.scan_root if args.scan_root else local_roots()
     application = Application(
-        args.database, roots, default_exclusions(roots, ROOT),
+        database, roots, default_exclusions(roots, ROOT),
         folder_roots=[*roots, *user_collection_roots()],
     )
     try:
         window = webview.create_window(
             "FileHarbor", str(entrypoint), js_api=DesktopApi(application),
-            width=1320, height=860, min_size=MIN_WINDOW_SIZE, background_color="#111315",
-            frameless=True, easy_drag=False,
+            width=1320, height=860, min_size=MIN_WINDOW_SIZE, background_color="#f0f3f5",
+            easy_drag=False,
         )
         window.events.closing += application.close
         expose_window_controls(window)
