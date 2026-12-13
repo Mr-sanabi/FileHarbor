@@ -149,6 +149,8 @@ def run():
                     f"{footer_has('Scan complete')} && {footer_has('2 files')} && {footer_has('3 folders')}",
                     "Small scan completes with exact subtree counts",
                 )
+                wait(footer_has("Scanner: Standard"), "The status bar identifies the effective Standard scanner")
+                assert latest_status["scanner"] == "Standard"
                 wait(
                     """Array.from(document.querySelectorAll('tbody tr')).some(tr => {
                       const cells = Array.from(tr.cells, td => td.textContent.trim());
