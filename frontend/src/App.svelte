@@ -7,6 +7,8 @@
   import type { ReadChildren, TreeChanges } from './lib/file-tree';
 
   const sampleMode = import.meta.env.DEV && !window.pywebview;
+  const initialPollDelay = 40;
+  const pollInterval = 200;
   const idle: ScanStatus = {
     generation: 0,
     revision: 0,
@@ -44,12 +46,13 @@
     scan = status;
   }
 
-  function schedulePoll() {
+  function schedulePoll(delay = pollInterval, nextDelay = pollInterval) {
     clearTimeout(timer);
-    if (!disposed && scan.phase === 'scanning') timer = setTimeout(() => void poll(), 200);
+    if (!disposed && scan.phase === 'scanning')
+      timer = setTimeout(() => void poll(nextDelay), delay);
   }
 
-  async function poll() {
+  async function poll(nextDelay: number) {
     const request = version;
     try {
       const current = await desktopTree.status();
@@ -65,7 +68,7 @@
     } catch (error) {
       if (version === request && !disposed) message = describe(error);
     } finally {
-      if (version === request) schedulePoll();
+      if (version === request) schedulePoll(nextDelay);
     }
   }
 
@@ -84,7 +87,8 @@
     readChildren = desktopTree.children(result.generation);
     appliedRevision = result.revision;
     publish(result);
-    schedulePoll();
+    // Let quick scans show results early, then return to the regular cadence.
+    schedulePoll(initialPollDelay, pollInterval - initialPollDelay);
   }
 
   async function chooseDirectory() {

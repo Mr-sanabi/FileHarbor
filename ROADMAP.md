@@ -27,5 +27,5 @@
 | M3.2 — Standard Scanner Optimization | COMPLETED | FindFirstFileExW Basic + Large Fetch прошёл A/B на фикстуре и регрессионные тесты. |
 | M3.3 — NTFS/MFT Scanner | PROBE ONLY · LIVE VALIDATION BLOCKED | Готов изолированный read-only probe одной записи. Быстрый сканер, автоматический выбор и сравнение требуют разрешённого повышенного запуска и отдельного NTFS-тома. |
 | M3.4 — Memory & Data Model Optimization | COMPLETED | Раздельные записи файлов и папок, −6,63% working set на 350 000 файлах, совпадающий результат. |
-| M3.5 — Frontend & Data Transfer Optimization | IN PROGRESS | Измерить эффект раннего первого запроса в WebView2, сохранить ограниченный DOM и страницы. |
-| M3.6 — Final Benchmarking & Validation | PENDING | Сравнить повторные прогоны, проверить корректность и задокументировать пробелы. |
+| M3.5 — Frontend & Data Transfer Optimization | COMPLETED | Первый опрос ускорил появление первой строки на малой фикстуре. DOM и размер страницы остались ограниченными. |
+| M3.6 — Final Benchmarking & Validation | IN PROGRESS | Сравнить повторные прогоны, проверить корректность и задокументировать пробелы. |
