@@ -78,6 +78,8 @@ This disables WebView2 GPU acceleration for that launch only, preserving existin
 
 For development, `start-demo.ps1 -ScanRoot '<fixture-folder>'` starts with a specified scope. Use a generated fixture for controlled testing. The Vite development server also provides a sample tree for frontend work.
 
+The status bar names the scanner used for the current result. The default is **Standard**. For MFT validation, `start-demo.ps1 -ExperimentalMft -ScanRoot '<local-NTFS-folder>'` attempts the experimental provider using the process's existing Windows token. It compares the private MFT candidate with Windows metadata before publishing any results and falls back to Standard if the check fails. The application does not request elevation. This comparison adds work and is intended for validation.
+
 ### Verify the desktop analyzer
 
 ```powershell

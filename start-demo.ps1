@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [string]$ScanRoot,
-    [switch]$SoftwareRendering
+    [switch]$SoftwareRendering,
+    [switch]$ExperimentalMft
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,6 +21,7 @@ if ($ScanRoot) {
     $launchArguments += @('--scan-root', $scanPath)
 }
 if ($SoftwareRendering) { $launchArguments += '--software-rendering' }
+if ($ExperimentalMft) { $launchArguments += '--experimental-mft' }
 Push-Location -LiteralPath $PSScriptRoot
 try {
     & $pythonExecutable @launchArguments

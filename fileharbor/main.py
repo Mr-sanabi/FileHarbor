@@ -77,6 +77,8 @@ def main():
     parser.add_argument("--debug", action="store_true", help="Enable webview developer tools.")
     parser.add_argument("--software-rendering", action="store_true",
                         help="Diagnostic only: disable WebView2 GPU acceleration for this process.")
+    parser.add_argument("--experimental-mft", action="store_true",
+                        help="Validate the read-only MFT provider against Standard before use.")
     args = parser.parse_args()
     entrypoint = ROOT / "frontend" / "dist" / "index.html"
     if not entrypoint.is_file():
@@ -105,7 +107,12 @@ def run_window(webview, entrypoint, args, database):
         database, roots, default_exclusions(roots, ROOT),
         folder_roots=[*roots, *user_collection_roots()],
     )
-    tree = TreeScanSession()
+    if args.experimental_mft:
+        from .ntfs_scanner import prepare_ntfs_scanner
+
+        tree = TreeScanSession(prepare_mft=prepare_ntfs_scanner)
+    else:
+        tree = TreeScanSession()
 
     def close():
         return tree.close() and application.close()
