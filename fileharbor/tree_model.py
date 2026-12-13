@@ -12,39 +12,55 @@ SORT_FIELDS = {"name", "size", "allocated", "files", "folders", "percentage", "m
 class Node:
     parent: int | None
     name: str
-    directory: bool
     modified: int | None
     skip: bool
     link: bool
-    children: list[int] | None = None
     size: int = 0
     allocated: int = 0
     missing_size: int = 0
     missing_allocation: int = 0
     measured_allocations: int = 0
+    incomplete: int = 0
+
+    @staticmethod
+    def from_entry(parent, entry):
+        incomplete = int(entry.skip or entry.error is not None)
+        if entry.directory:
+            return DirectoryNode(
+                parent, entry.name, entry.modified, entry.skip, entry.link,
+                missing_allocation=int(entry.skip), incomplete=incomplete,
+                pending=int(not entry.skip),
+            )
+        return FileNode(
+            parent, entry.name, entry.modified, entry.skip, entry.link,
+            entry.size or 0, entry.allocated or 0, int(entry.size is None),
+            int(entry.allocated is None), int(entry.allocated is not None),
+            incomplete, entry.identity,
+        )
+
+
+@dataclass(slots=True)
+class DirectoryNode(Node):
+    directory = True
+    identity = None
+    hardlink_alias = False
+
+    children: list[int] | None = None
     files: int = 0
     folders: int = 0
     pending: int = 0
-    incomplete: int = 0
+
+
+@dataclass(slots=True)
+class FileNode(Node):
+    directory = False
+    children = None
+    files = 1
+    folders = 0
+    pending = 0
+
     identity: tuple[int, bytes | int] | None = None
     hardlink_alias: bool = False
-
-    @classmethod
-    def from_entry(cls, parent, entry):
-        node = cls(parent, entry.name, entry.directory, entry.modified, entry.skip, entry.link)
-        node.pending = int(entry.directory and not entry.skip)
-        node.incomplete = int(entry.skip or entry.error is not None)
-        if entry.directory:
-            node.missing_allocation = int(entry.skip)
-        else:
-            node.identity = entry.identity
-            node.size = entry.size or 0
-            node.allocated = entry.allocated or 0
-            node.missing_size = int(entry.size is None)
-            node.missing_allocation = int(entry.allocated is None)
-            node.measured_allocations = int(entry.allocated is not None)
-            node.files = 1
-        return node
 
 
 @dataclass(slots=True)
@@ -156,11 +172,16 @@ class ScanTree:
         old_value = 0 if old_owner.hardlink_alias else (group.allocation or 0)
         old_missing = 0 if old_owner.hardlink_alias else unknown
         old_measured = int(not old_owner.hardlink_alias and not unknown)
-        self._apply(old_owner_id, Delta(
+        correction = Delta(
             allocated=old_value - old_owner.allocated,
             missing_allocation=old_missing - old_owner.missing_allocation,
             measured_allocations=old_measured - old_owner.measured_allocations,
-        ))
+        )
+        old_owner.allocated = old_value
+        old_owner.missing_allocation = old_missing
+        old_owner.measured_allocations = old_measured
+        self._touch(old_owner)
+        self._apply(old_owner.parent, correction)
         node.allocated = 0 if node.hardlink_alias else (group.allocation or 0)
         node.missing_allocation = 0 if node.hardlink_alias else unknown
         node.measured_allocations = int(not node.hardlink_alias and not unknown)
