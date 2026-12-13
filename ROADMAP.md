@@ -15,6 +15,6 @@
 | Checkpoint | Статус | Условие закрытия |
 |---|---|---|
 | M2.1 — Backend & Research Audit | COMPLETED | Актуальные исходники и два референса сопоставлены, решения и их статус зафиксированы в [RESEARCH_INTEGRATION.md](RESEARCH_INTEGRATION.md). |
-| M2.2 — Scanner & Data Architecture | AWAITING ARCHITECTURE DECISION | Согласован формат хранения модели. Сканирование Windows проверено независимо от UI. |
-| M2.3 — Frontend & Backend Integration | PENDING | Реальные результаты доступны через экран M1, дерево читает ограниченные порции. |
-| M2.4 — Validation & Testing | PENDING | Запущенный WebView2, фикстуры, проверки метрик и документированный baseline. |
+| M2.2 — Scanner & Data Architecture | COMPLETED | Сессионное дерево, Windows-сканер, учёт hard links, отмена и повторный запуск проверены отдельно от UI. |
+| M2.3 — Frontend & Backend Integration | COMPLETED | Реальное дерево в экране M1, порции ветвей и виртуализация проверены в WebView2. |
+| M2.4 — Validation & Testing | PARTIALLY VALIDATED | Проверены UI, реальные NTFS-фикстуры, корень временного диска и [исходные показатели](BENCHMARKS.md). Осталась проверка нативной символьной ссылки при наличии привилегий и реального облачного placeholder. |

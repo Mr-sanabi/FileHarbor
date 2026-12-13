@@ -1,4 +1,5 @@
-import type { TreeNode, TreeSource } from './file-tree';
+import { sortChildren } from './file-tree';
+import type { ReadChildren, TreeNode, TreeSource } from './file-tree';
 
 type Fixture = {
   name: string;
@@ -88,16 +89,19 @@ function materialize(fixture: Fixture, id: string, order: number): TreeNode {
     id,
     name: fixture.name,
     kind: isDirectory ? 'directory' : 'file',
-    size: isDirectory ? children.reduce((sum, child) => sum + child.size, 0) : bytes,
+    size: isDirectory ? children.reduce((sum, child) => sum + (child.size ?? 0), 0) : bytes,
     allocated: isDirectory
-      ? children.reduce((sum, child) => sum + child.allocated, 0)
+      ? children.reduce((sum, child) => sum + (child.allocated ?? 0), 0)
       : (fixture.allocated ?? Math.ceil(bytes / 4096) * 4096),
     files: isDirectory ? children.reduce((sum, child) => sum + child.files, 0) : 1,
     folders: children.reduce(
       (sum, child) => sum + child.folders + Number(child.kind === 'directory'),
       0,
     ),
-    modified: children.length ? Math.max(...children.map((child) => child.modified)) : modified,
+    modified: children.length
+      ? Math.max(...children.map((child) => child.modified ?? 0))
+      : modified,
+    childCount: children.length,
     children,
   };
 }
@@ -110,3 +114,21 @@ export const mockTree: TreeSource = {
     return materialize(fixture.root, id, 0);
   },
 };
+
+export function mockPageReader(root: TreeNode): ReadChildren {
+  const nodes = new Map<string, TreeNode>();
+  const pending = [root];
+  while (pending.length) {
+    const node = pending.pop()!;
+    nodes.set(node.id, node);
+    pending.push(...node.children);
+  }
+  return async (parentId, offset, limit, sort, descending) => {
+    const children = nodes.get(parentId)?.children ?? [];
+    return {
+      revision: 0,
+      total: children.length,
+      items: sortChildren(children, sort, descending).slice(offset, offset + limit),
+    };
+  };
+}

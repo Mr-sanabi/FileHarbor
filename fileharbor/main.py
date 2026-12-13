@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from .application import Application
 from .folder_groups import user_collection_roots
 from .scanner import default_exclusions, local_roots
+from .tree_web_api import TreeWebApi
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,28 +98,40 @@ def main():
 
 
 def run_window(webview, entrypoint, args, database):
+    from .tree_session import TreeScanSession
+
     roots = args.scan_root if args.scan_root else local_roots()
     application = Application(
         database, roots, default_exclusions(roots, ROOT),
         folder_roots=[*roots, *user_collection_roots()],
     )
+    tree = TreeScanSession()
+
+    def close():
+        return tree.close() and application.close()
+
     try:
         window = webview.create_window(
             "FileHarbor", str(entrypoint), js_api=DesktopApi(application),
             width=1320, height=860, min_size=MIN_WINDOW_SIZE, background_color="#f0f3f5",
             easy_drag=False,
         )
-        window.events.closing += application.close
+        window.events.closing += close
         expose_window_controls(window)
+        TreeWebApi(
+            tree, window, webview.FileDialog.FOLDER,
+            initial_path=args.scan_root[0] if args.scan_root else None,
+        ).expose()
         # Different browser flags cannot share a running WebView2 profile.
         profile = "webview-software" if args.software_rendering else "webview"
         webview.start(gui="edgechromium", http_server=True, debug=args.debug,
                       private_mode=True, storage_path=str(ROOT / ".cache" / profile))
     except BaseException:
+        tree.close()
         application.abort()
         raise
     else:
-        application.close()
+        close()
 
 
 if __name__ == "__main__":

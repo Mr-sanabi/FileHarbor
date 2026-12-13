@@ -4,9 +4,9 @@ Working codename for a Windows application that helps find and review unwanted f
 
 ## Project status
 
-The first working desktop demo connects a real file scanner, SQLite storage, and a Svelte interface inside pywebview. It supports live category counts and sizes, a file-type distribution chart, sorting, paginated file lists, and adding/removing quarantine marks.
+The Windows desktop GUI opens a file-system tree in pywebview. **Select Directory** starts a metadata scan of a folder or drive. **Refresh** starts a new scan of the same path. The current tree lives in memory and closes with the app. A separate terminal demo uses the earlier flat SQLite catalog.
 
-Quarantine is a review list: files are never moved or deleted by this demo. Discovery reads filesystem metadata and supported launcher manifests, without opening cataloged file contents. Sending files to the Recycle Bin and complete crash-time recovery are future work.
+The desktop scan is read-only. Logical size counts each observed path. Allocated size counts the physical allocation of a hard-linked file once per scan and may be partial when Windows cannot supply metadata. It describes measured allocation only. See the [roadmap](ROADMAP.md) and [research integration report](RESEARCH_INTEGRATION.md).
 
 ## Project layout
 
@@ -53,7 +53,7 @@ Open Windows Terminal and run this from the project directory with Python 3.11 o
 
 The workspace opens in the current terminal. Use ↑ and ↓ to select **Scan computer**, **Stop scan**, or **Exit**, and press Enter to run the selected command. The chart and catalog preview update as scan results become available. This mode uses only the Python standard library.
 
-The terminal and graphical modes use the same local catalog. Close one before opening the other. To scan a specific directory with a separate database, pass `--scan-root` and `--database`:
+The terminal uses the legacy flat catalog. To scan a specific directory with a separate database, pass `--scan-root` and `--database`:
 
 ```powershell
 .\.venv\Scripts\python.exe -m fileharbor.terminal --scan-root 'D:\path\to\fixtures' --database '.\.cache\terminal-test.sqlite3'
@@ -69,53 +69,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start-demo.ps1 -SoftwareRe
 
 This disables WebView2 GPU acceleration for that launch only, preserving existing WebView2 arguments. It is a diagnostic comparison, not a confirmed fix; software rendering may itself be slower. Launch without the switch to return to the default. Windows display and driver settings are unchanged. See [Microsoft's development-only browser flags](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/webview-features-flags).
 
-### First session
+### First desktop session
 
-1. Click **Scan computer**. Discovery runs only after this action, across fixed and removable local Windows drives. Network drives are excluded.
-2. Watch categories, total counts, sizes, and the distribution chart fill as metadata is indexed.
-3. Choose a category, then sort by size or modification date. Lists are paginated in groups of 200.
-4. Select rows and choose **Add to quarantine**. One selection is saved as one operation.
-5. Open **Quarantine** to review the selection and remove marks if needed.
+1. Click **Select Directory** and choose a folder or drive. The tree starts to populate while metadata is scanned.
+2. Expand directories and sort their contents by clicking a column header. The status bar reports progress and problems encountered during the scan.
+3. Click **Stop** to interrupt a scan. **Refresh** starts a fresh scan of the selected path.
+4. A dash indicates missing or inapplicable data. Partial sizes include only measured contributions. Linked, redirected and remote-on-demand entries may be listed without traversal or allocation details.
 
-### Folders are whole catalog items
+For development, `start-demo.ps1 -ScanRoot '<fixture-folder>'` starts with a specified scope. Use a generated fixture for controlled testing. The Vite development server also provides a sample tree for frontend work.
 
-On Windows, FileHarbor groups ordinary folders at the top level of scanned drives and directly inside collections such as Downloads, Desktop, and Documents. Windows system exclusions still apply. For example, `Downloads\Project\Assets\image.png` contributes to the `Project` row, while `Downloads\setup.exe` remains a separate file. Folder sizes sum the ordinary files found by the scan. Recognized games remain separate and do not count twice. The Modified column shows the newest cataloged file's modification date within a folder.
-
-Find these rows in **All items** and **Folders** after a new scan. Folder rows are informational. Existing marks on their files stay in **Quarantine**.
-
-### Games are whole catalog items
-
-Recognized Steam and Epic Games installations appear once in **Games**, with the launcher, total measured size, and number of contained files. Their component files are not separate cleanup candidates. An incomplete size measurement is labeled. Catalog counts refer to items: a game is one item regardless of how many files it contains.
-
-After updating, restart the desktop window and run a new scan. Existing databases migrate additively. If old quarantine marks point to internal files of a recognized game, the marks are cleared with a notice; the complete game is not automatically selected. Other marks remain intact. Removal from quarantine only removes the mark.
-
-Whole-drive scans locate Steam through its registry/library metadata and Epic through ProgramData manifests. Scoped development scans use metadata under their scan roots. Recognized game roots are measured separately, including games beneath otherwise excluded Program Files directories. Only launcher metadata is opened; game contents are inspected through filesystem metadata. Unknown launchers or unreadable/malformed installation metadata are not universally recognized.
-
-See [KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for fix coverage and [PERFORMANCE.md](docs/PERFORMANCE.md) for measurements and the code-review route.
-
-**Stop scan** cancels discovery while retaining the records found so far for the current session. Closing the window stops the worker before normal-exit cleanup. After a normal exit, only quarantined records are retained; after an unexpected exit, committed catalog records are available and a recovery notice is shown. Automatic continuation of a previously interrupted scan, restoration of the previous UI selection, and recovery of uncommitted batches are not implemented.
-
-The demo skips inaccessible paths and reports their count. Initial exclusions are the current Windows, Program Files, Program Files (x86), ProgramData, and current user's AppData directories; each drive's Recycle Bin, System Volume Information, and Recovery directories; and this project's runtime/cache/database folders. Symlinks and Windows junctions are not followed. No file extensions are excluded. Changing exclusion settings through the UI is deferred.
-
-For a limited development scan, use a CLI override (there is no directory picker in the demo):
-
-```powershell
-.\start-demo.ps1 -ScanRoot 'D:\Desktop organizer'
-```
-
-To rebuild after frontend changes, run `npm run build` in `frontend/`. `npm run dev` also allows frontend development in a browser; Python operations need the desktop bridge. Browser mode shows an explanatory message rather than synthetic catalog data.
-
-### Verify the demo
+### Verify the desktop analyzer
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest -v
 Set-Location frontend
 npm run build
 Set-Location ..
-.\.venv\Scripts\python.exe tools\smoke_desktop.py
+.\.venv\Scripts\python.exe tools\smoke_tree_desktop.py
 ```
 
-The 38 unit tests use temporary data inside this project. The desktop smoke check exercises 26 scenarios through a real window: live updates, pagination/scroll behavior, Steam/Epic groups, quarantine, sorting, compact layout and shutdown. It uses generated fixtures, closes itself, and has a 75-second watchdog. Fixture presence and sizes are checked; metadata-only traversal is checked separately. Screenshots/results are saved under `.cache/`.
+The smoke check opens WebView2 with generated local fixtures. It records interactive results and a screenshot under `.cache/`. Scanner-only measurements are documented in [BENCHMARKS.md](BENCHMARKS.md). The earlier [catalog measurements](docs/PERFORMANCE.md) cover the legacy backend.
 
 ## Planned behavior
 

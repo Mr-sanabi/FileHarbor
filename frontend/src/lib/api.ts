@@ -1,13 +1,17 @@
 // This is the only module that knows which desktop shell hosts the frontend.
 import type { CatalogOptions, DesktopBridge } from './types';
+import type { TreeDesktopBridge } from './desktop-tree';
 
 declare global {
   interface Window {
-    pywebview?: { api: DesktopBridge; state: EventTarget & { maximized?: boolean } };
+    pywebview?: {
+      api: DesktopBridge & TreeDesktopBridge;
+      state: EventTarget & { maximized?: boolean };
+    };
   }
 }
 
-async function bridge(): Promise<DesktopBridge> {
+export async function bridge(): Promise<DesktopBridge & TreeDesktopBridge> {
   if (window.pywebview?.api) return window.pywebview.api;
   return new Promise((resolve, reject) => {
     const ready = () => {

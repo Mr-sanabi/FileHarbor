@@ -73,6 +73,7 @@ select:focus-visible {
 
 .tree-scroll {
   overflow: auto;
+  overflow-anchor: none;
   scroll-padding-top: 27px;
 }
 
@@ -140,6 +141,15 @@ select:focus-visible {
   text-overflow: ellipsis;
   border-right: 1px solid #eef0f2;
   border-bottom: 1px solid #eef0f2;
+}
+
+.file-tree .tree-spacer td {
+  padding: 0;
+  border: 0;
+}
+
+.tree-placeholder {
+  color: #536871;
 }
 
 .file-tree tbody tr:hover {
