@@ -7,6 +7,7 @@ import os
 from queue import Queue
 from threading import Event, RLock, Thread, current_thread
 
+from .ntfs_probe import NtfsProbeUnavailable
 from .tree_model import SORT_FIELDS, ScanTree
 from .tree_scan import StandardScanner
 
@@ -25,6 +26,8 @@ class ScanRun:
     phase: str = "scanning"
     revision: int = 0
     model: ScanTree | None = None
+    scanner: str | None = None
+    scanner_fallback: str | None = None
     errors: int = 0
     skipped: int = 0
     error: str | None = None
@@ -35,10 +38,11 @@ class ScanRun:
 class TreeScanSession:
     """Run at most one worker pool. Only the coordinator writes the active tree."""
 
-    def __init__(self, scanner=None, *, workers=4, queue_size=8, batch_size=128):
+    def __init__(self, scanner=None, *, prepare_mft=None, workers=4, queue_size=8, batch_size=128):
         if any(type(size) is not int or size < 1 for size in (workers, queue_size, batch_size)):
             raise ValueError("Worker, queue and batch sizes must be positive integers")
         self._scanner = scanner if scanner is not None else StandardScanner()
+        self._prepare_mft = prepare_mft
         self._workers = workers
         self._queue_size = queue_size
         self._batch_size = batch_size
@@ -75,6 +79,8 @@ class TreeScanSession:
             "generation": run.generation,
             "revision": run.revision,
             "phase": run.phase,
+            "scanner": run.scanner,
+            "scanner_fallback": run.scanner_fallback,
             "path": run.path,
             "root": root,
             "files": root["files"] if root is not None else 0,
@@ -159,11 +165,7 @@ class TreeScanSession:
                     return
             try:
                 if not run.cancelled.is_set():
-                    root = self._scanner.root(run.path)
-                    with self._lock:
-                        run.model = ScanTree(run.path, root)
-                        self._publish(run)
-                    self._build(run)
+                    self._scan(run)
             except Exception as error:
                 with self._lock:
                     if not run.cancelled.is_set():
@@ -176,12 +178,42 @@ class TreeScanSession:
                         run.phase = "cancelled" if run.cancelled.is_set() else "completed"
                     self._publish(run)
 
-    def _read_directory(self, node_id, path, cancelled, results):
+    def _scan(self, run):
+        scanner, root, fallback = self._scanner, None, None
+        scanner_name = "Standard"
+        if self._prepare_mft is not None:
+            try:
+                # The candidate prepares and validates its data while private.
+                # A fallback must happen before the model or any rows exist.
+                candidate = self._prepare_mft(run.path, run.cancelled)
+                if run.cancelled.is_set():
+                    return
+                root = candidate.root(run.path)
+                scanner, scanner_name = candidate, "MFT"
+            except NtfsProbeUnavailable as error:
+                fallback = str(error)
+
+        with self._lock:
+            if run.cancelled.is_set():
+                return
+            run.scanner, run.scanner_fallback = scanner_name, fallback
+
+        if root is None:
+            root = scanner.root(run.path)
+
+        with self._lock:
+            if run.cancelled.is_set():
+                return
+            run.model = ScanTree(run.path, root)
+            self._publish(run)
+        self._build(run, scanner)
+
+    def _read_directory(self, scanner, node_id, path, cancelled, results):
         batch, error = [], None
         try:
             if cancelled.is_set():
                 return
-            for entry in self._scanner.entries(path, cancelled):
+            for entry in scanner.entries(path, cancelled):
                 if cancelled.is_set():
                     break
                 batch.append(entry)
@@ -195,7 +227,7 @@ class TreeScanSession:
                 results.put((node_id, batch, None))
             results.put((node_id, None, error))
 
-    def _build(self, run):
+    def _build(self, run, scanner):
         results = Queue(maxsize=self._queue_size)
         cursor = 1
         pending = set()
@@ -215,7 +247,7 @@ class TreeScanSession:
                                     break
                             else:
                                 break
-                        pool.submit(self._read_directory, node_id, path, run.cancelled, results)
+                        pool.submit(self._read_directory, scanner, node_id, path, run.cancelled, results)
                         pending.add(node_id)
                     if not pending:
                         return

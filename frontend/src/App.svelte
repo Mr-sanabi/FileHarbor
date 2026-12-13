@@ -13,6 +13,8 @@
     generation: 0,
     revision: 0,
     phase: 'idle',
+    scanner: null,
+    scanner_fallback: null,
     path: '',
     root: null,
     files: 0,
@@ -253,6 +255,12 @@
     {/if}
     {#if scan.skipped}<span>{numberLabel(scan.skipped)} skipped</span>{/if}
     {#if selectedName}<span class="status-selection" title={selectedName}>{selectedName}</span>{/if}
-    {#if sampleMode}<span class="status-source">Sample data</span>{/if}
+    {#if sampleMode}
+      <span class="status-source">Sample data</span>
+    {:else if scan.scanner}
+      <span class="status-source" title={scan.scanner_fallback ?? undefined}>
+        Scanner: {scan.scanner}
+      </span>
+    {/if}
   </footer>
 </div>

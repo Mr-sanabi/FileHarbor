@@ -12,6 +12,8 @@ interface DesktopStatus {
   generation: number;
   revision: number;
   phase: 'idle' | 'scanning' | 'completed' | 'cancelled' | 'failed';
+  scanner: 'Standard' | 'MFT' | null;
+  scanner_fallback: string | null;
   path: string;
   root: DesktopNode | null;
   files: number;

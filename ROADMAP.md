@@ -25,7 +25,7 @@
 |---|---|---|
 | M3.1 — Profiling & Bottleneck Analysis | PROFILED · PARITY OPEN | Измерены сканер, модель и WebView2. Атрибуция разницы по каталогам ожидает сопоставимого отчёта TreeSize. |
 | M3.2 — Standard Scanner Optimization | COMPLETED | FindFirstFileExW Basic + Large Fetch прошёл A/B на фикстуре и регрессионные тесты. |
-| M3.3 — NTFS/MFT Scanner | PROBE ONLY · LIVE VALIDATION BLOCKED | Готов изолированный read-only probe одной записи. Быстрый сканер, автоматический выбор и сравнение требуют разрешённого повышенного запуска и отдельного NTFS-тома. |
+| M3.3 — NTFS/MFT Scanner | IN PROGRESS | Готовы probe, статус используемого сканера и проверенный переход к Standard до публикации результатов. Реальный MFT-поставщик и сравнение на C: ещё проверяются. |
 | M3.4 — Memory & Data Model Optimization | COMPLETED | Раздельные записи файлов и папок, −6,63% working set на 350 000 файлах, совпадающий результат. |
 | M3.5 — Frontend & Data Transfer Optimization | COMPLETED | Первый опрос ускорил появление первой строки на малой фикстуре. DOM и размер страницы остались ограниченными. |
 | M3.6 — Final Benchmarking & Validation | PARTIALLY VALIDATED | Пройдены стандартные проверки и серия C:. Сопоставимые прогоны MFT, TreeSize и FreeSize остаются открыты. |
