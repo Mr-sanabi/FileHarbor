@@ -15,6 +15,11 @@ OPEN_EXISTING = 3
 OPEN_NO_RECALL = 0x00100000
 OPEN_REPARSE_POINT = 0x00200000
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+FIND_EX_INFO_BASIC = 1
+FIND_EX_SEARCH_NAME_MATCH = 0
+FIND_FIRST_EX_LARGE_FETCH = 2
+# ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER.
+UNSUPPORTED_FIND_OPTIONS = (1, 50, 87)
 
 
 class FindData(ctypes.Structure):
@@ -96,6 +101,10 @@ class WindowsMetadata:
 
         self._get_attributes = bind("GetFileAttributesExW", boolean, path, ctypes.c_int, pointer)
         self._find_first = bind("FindFirstFileW", handle, path, ctypes.POINTER(FindData))
+        self._find_first_ex = bind(
+            "FindFirstFileExW", handle, path, ctypes.c_int, ctypes.POINTER(FindData),
+            ctypes.c_int, pointer, dword,
+        )
         self._find_next = bind("FindNextFileW", boolean, handle, ctypes.POINTER(FindData))
         self._find_close = bind("FindClose", boolean, handle)
         self._open = bind("CreateFileW", handle, path, dword, dword, pointer, dword, dword, handle)
@@ -117,7 +126,14 @@ class WindowsMetadata:
         if not attributes & DIRECTORY or attributes & (REPARSE | OFFLINE_OR_RECALL):
             raise OSError("Directory is unavailable or a reparse point")
         data = FindData()
-        handle = self._find_first(extended_path(os.path.join(path, "*")), ctypes.byref(data))
+        pattern = extended_path(os.path.join(path, "*"))
+        pointer = ctypes.byref(data)
+        handle = self._find_first_ex(
+            pattern, FIND_EX_INFO_BASIC, pointer, FIND_EX_SEARCH_NAME_MATCH,
+            None, FIND_FIRST_EX_LARGE_FETCH,
+        )
+        if handle == INVALID_HANDLE_VALUE and ctypes.get_last_error() in UNSUPPORTED_FIND_OPTIONS:
+            handle = self._find_first(pattern, pointer)
         if handle == INVALID_HANDLE_VALUE:
             error = ctypes.get_last_error()
             if error == 2:

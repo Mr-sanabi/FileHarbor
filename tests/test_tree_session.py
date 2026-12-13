@@ -1,3 +1,4 @@
+import ctypes
 import os
 from pathlib import Path
 import subprocess
@@ -71,6 +72,33 @@ class TreeSessionTests(unittest.TestCase):
             self.assertEqual((node["name"], node["size"]), ("файл📁.txt", 4097))
             with self.assertRaises(ValueError):
                 self.session.children(run["generation"], 1, limit=257)
+
+    @unittest.skipUnless(os.name == "nt", "Windows enumeration")
+    def test_windows_directory_listing_falls_back_only_for_unsupported_options(self):
+        with TemporaryDirectory(prefix=".demo-test-", dir=ROOT) as folder:
+            path = Path(folder)
+            (path / "nested").mkdir()
+            (path / "данные.txt").write_bytes(b"file")
+            metadata = windows_metadata.WindowsMetadata()
+
+            def rows():
+                return sorted(
+                    (entry.cFileName, entry.dwFileAttributes, windows_metadata.logical_size(entry))
+                    for entry in metadata.list_directory(folder)
+                )
+
+            original = rows()
+            errors = iter((87, 5))
+
+            def fail_find_ex(*_arguments):
+                ctypes.set_last_error(next(errors))
+                return windows_metadata.INVALID_HANDLE_VALUE
+
+            metadata._find_first_ex = fail_find_ex
+            self.assertEqual(rows(), original)
+            with self.assertRaises(PermissionError) as failure:
+                rows()
+            self.assertEqual(failure.exception.winerror, 5)
 
     def test_hardlink_paths_counted_but_allocate_once(self):
         with TemporaryDirectory(prefix=".demo-test-", dir=ROOT) as folder:
