@@ -3,10 +3,17 @@
 param(
     [string]$ScanRoot,
     [switch]$SoftwareRendering,
-    [switch]$ExperimentalMft
+    [Alias('ExperimentalMft')][switch]$Mft
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Mft) {
+    $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $currentPrincipal = [Security.Principal.WindowsPrincipal]::new($currentIdentity)
+    if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'MFT requires an elevated PowerShell. Open PowerShell as administrator and run start-demo.ps1 -Mft again.'
+    }
+}
 $pythonExecutable = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $pythonExecutable)) {
     throw 'Create the project virtual environment and install requirements.txt first. See README.md.'
@@ -21,7 +28,7 @@ if ($ScanRoot) {
     $launchArguments += @('--scan-root', $scanPath)
 }
 if ($SoftwareRendering) { $launchArguments += '--software-rendering' }
-if ($ExperimentalMft) { $launchArguments += '--experimental-mft' }
+if ($Mft) { $launchArguments += '--mft' }
 Push-Location -LiteralPath $PSScriptRoot
 try {
     & $pythonExecutable @launchArguments

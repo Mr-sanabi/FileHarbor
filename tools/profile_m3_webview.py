@@ -168,7 +168,11 @@ def run():
 
             try:
                 window.events.loaded.wait(15)
-                wait(f"!!document.querySelector('{toolbar}') && !!window.pywebview?.api.tree_children", "bridge readiness")
+                wait(
+                    f"!!window.pywebview?.api.tree_children && "
+                    f"document.querySelector('{toolbar}')?.disabled === false",
+                    "bridge and directory picker readiness",
+                )
                 assert evaluate(PROBE)
                 cdp("Performance.enable")
                 evaluate(f"window.fileHarborProfile.resetStart(); document.querySelector('{toolbar}').click()")

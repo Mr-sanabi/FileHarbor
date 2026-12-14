@@ -292,4 +292,7 @@ select:focus-visible {
 
 .status-source {
   margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

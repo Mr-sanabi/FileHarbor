@@ -7,14 +7,18 @@ import os
 
 DIRECTORY = 0x10
 REPARSE = 0x400
-COMPRESSED_OR_SPARSE = 0x800 | 0x200
+COMPRESSED = 0x800
+SPARSE = 0x200
+COMPRESSED_OR_SPARSE = COMPRESSED | SPARSE
 OFFLINE_OR_RECALL = 0x1000 | 0x40000 | 0x400000
 FILE_READ_ATTRIBUTES = 0x80
 SHARE_ALL = 1 | 2 | 4
 OPEN_EXISTING = 3
 OPEN_NO_RECALL = 0x00100000
 OPEN_REPARSE_POINT = 0x00200000
+BACKUP_SEMANTICS = 0x02000000
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+FILE_ID_TYPE = 0
 FIND_EX_INFO_BASIC = 1
 FIND_EX_SEARCH_NAME_MATCH = 0
 FIND_FIRST_EX_LARGE_FETCH = 2
@@ -41,6 +45,16 @@ class AttributeData(ctypes.Structure):
     _fields_ = FindData._fields_[:6]
 
 
+class BasicInfo(ctypes.Structure):
+    _fields_ = [
+        ("creation", ctypes.c_int64),
+        ("accessed", ctypes.c_int64),
+        ("modified", ctypes.c_int64),
+        ("changed", ctypes.c_int64),
+        ("attributes", wintypes.DWORD),
+    ]
+
+
 class StandardInfo(ctypes.Structure):
     _fields_ = [
         ("allocation", ctypes.c_int64),
@@ -53,6 +67,21 @@ class StandardInfo(ctypes.Structure):
 
 class FileIdInfo(ctypes.Structure):
     _fields_ = [("volume", ctypes.c_uint64), ("file_id", ctypes.c_ubyte * 16)]
+
+
+class FileIdValue(ctypes.Union):
+    _fields_ = [
+        ("ntfs", ctypes.c_int64),
+        ("extended", ctypes.c_ubyte * 16),
+    ]
+
+
+class FileIdDescriptor(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.DWORD),
+        ("kind", ctypes.c_int),
+        ("id", FileIdValue),
+    ]
 
 
 class AttributeTagInfo(ctypes.Structure):
@@ -82,9 +111,13 @@ def logical_size(data):
     return (data.nFileSizeHigh << 32) + data.nFileSizeLow
 
 
+def _filetime_ms(ticks):
+    return ticks // 10_000 - 11_644_473_600_000 if ticks else None
+
+
 def modified_ms(data):
     ticks = (data.ftLastWriteTime.dwHighDateTime << 32) + data.ftLastWriteTime.dwLowDateTime
-    return ticks // 10_000 - 11_644_473_600_000 if ticks else None
+    return _filetime_ms(ticks)
 
 
 class WindowsMetadata:
@@ -108,6 +141,10 @@ class WindowsMetadata:
         self._find_next = bind("FindNextFileW", boolean, handle, ctypes.POINTER(FindData))
         self._find_close = bind("FindClose", boolean, handle)
         self._open = bind("CreateFileW", handle, path, dword, dword, pointer, dword, dword, handle)
+        self._open_by_id = bind(
+            "OpenFileById", handle, handle, ctypes.POINTER(FileIdDescriptor),
+            dword, dword, pointer, dword,
+        )
         self._get_info = bind(
             "GetFileInformationByHandleEx", boolean, handle, ctypes.c_int, pointer, dword
         )
@@ -159,19 +196,34 @@ class WindowsMetadata:
             raise ctypes.WinError(ctypes.get_last_error())
         return value
 
-    def file_metrics(self, path, expected_size):
-        """Return stream allocation and identity from an attribute-only handle."""
+    def _open_attributes(self, path, flags=0):
         handle = self._open(
             extended_path(path),
             FILE_READ_ATTRIBUTES,
             SHARE_ALL,
             None,
             OPEN_EXISTING,
-            OPEN_REPARSE_POINT | OPEN_NO_RECALL,
+            OPEN_REPARSE_POINT | OPEN_NO_RECALL | flags,
             None,
         )
         if handle == INVALID_HANDLE_VALUE:
             raise ctypes.WinError(ctypes.get_last_error())
+        return handle
+
+    def _allocation(self, handle, attributes, standard):
+        if attributes & COMPRESSED_OR_SPARSE:
+            # FileStandardInfo can report the uncompressed allocation on
+            # NTFS. Query the actual stored size on the same safe handle.
+            return self._info(handle, 8, CompressionInfo()).compressed_size
+        return standard.allocation
+
+    def _identity(self, handle):
+        identifier = self._info(handle, 18, FileIdInfo())
+        return identifier.volume, bytes(identifier.file_id)
+
+    def file_metrics(self, path, expected_size):
+        """Return stream allocation and identity from an attribute-only handle."""
+        handle = self._open_attributes(path)
         try:
             attributes = self._info(handle, 9, AttributeTagInfo()).attributes
             if attributes & (DIRECTORY | REPARSE | OFFLINE_OR_RECALL):
@@ -179,15 +231,52 @@ class WindowsMetadata:
             standard = self._info(handle, 1, StandardInfo())
             if standard.logical != expected_size or standard.delete_pending:
                 raise OSError("File changed during scan")
-            allocation = standard.allocation
-            if attributes & COMPRESSED_OR_SPARSE:
-                # FileStandardInfo can report the uncompressed allocation on
-                # NTFS. Query the actual stored size on the same safe handle.
-                allocation = self._info(handle, 8, CompressionInfo()).compressed_size
-            identity = None
-            if standard.links > 1:
-                identifier = self._info(handle, 18, FileIdInfo())
-                identity = identifier.volume, bytes(identifier.file_id)
+            allocation = self._allocation(handle, attributes, standard)
+            identity = self._identity(handle) if standard.links > 1 else None
             return allocation, identity
+        finally:
+            self._close(handle)
+
+    def ntfs_metrics(self, volume_handle, file_reference):
+        """Return logical bytes, allocated bytes, modified epoch ms and attributes."""
+        if not 0 < file_reference < 1 << 64:
+            raise OSError("Invalid NTFS file reference")
+        descriptor = FileIdDescriptor(
+            ctypes.sizeof(FileIdDescriptor), FILE_ID_TYPE, FileIdValue(ntfs=file_reference)
+        )
+        handle = self._open_by_id(
+            volume_handle,
+            ctypes.byref(descriptor),
+            FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            None,
+            OPEN_REPARSE_POINT | OPEN_NO_RECALL,
+        )
+        if handle == INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            basic = self._info(handle, 0, BasicInfo())
+            if basic.attributes & (DIRECTORY | REPARSE | OFFLINE_OR_RECALL):
+                raise OSError("File was replaced or must not be opened")
+            standard = self._info(handle, 1, StandardInfo())
+            if standard.delete_pending or standard.directory or standard.logical < 0:
+                raise OSError("File changed during scan")
+            allocation = self._allocation(handle, basic.attributes, standard)
+            if allocation < 0:
+                raise OSError("File allocation is unavailable")
+            return standard.logical, allocation, _filetime_ms(basic.modified), basic.attributes
+        finally:
+            self._close(handle)
+
+    def path_identity(self, path):
+        """Return the volume serial and 128-bit file ID of a file or directory."""
+        handle = self._open_attributes(path, BACKUP_SEMANTICS)
+        try:
+            attributes = self._info(handle, 9, AttributeTagInfo()).attributes
+            if attributes & (REPARSE | OFFLINE_OR_RECALL):
+                raise OSError("Path was replaced or must not be opened")
+            if self._info(handle, 1, StandardInfo()).delete_pending:
+                raise OSError("Path changed during scan")
+            return self._identity(handle)
         finally:
             self._close(handle)

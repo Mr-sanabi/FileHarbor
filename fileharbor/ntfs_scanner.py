@@ -1,184 +1,279 @@
-"""MFT directory provider admitted by a read-only Win32 parity pass."""
+"""Build a read-only tree from NTFS records under explicit administrative access."""
 
+from collections import deque
+from dataclasses import replace
 import ntpath
 import re
 from threading import Event
 
-from .ntfs_probe import FileReference, NtfsProbeUnavailable, cancelled_check, read_mft_records
-from .tree_scan import Entry, StandardScanner
-from .windows_metadata import OFFLINE_OR_RECALL, REPARSE
+from .ntfs_probe import (
+    DATA_COMPRESSED, DATA_SPARSE, NtfsProbeUnavailable, NtfsRawReadUnsupported, _open_volume,
+    cancelled_check, read_mft_records,
+)
+from .tree_model import ERROR_HISTORY, PreparedScan, ScanTree
+from .tree_scan import Entry
+from .windows_metadata import COMPRESSED, OFFLINE_OR_RECALL, REPARSE, SPARSE, WindowsMetadata
 
 
 _VOLUME_ROOT_RECORD = 5
-_BLOCKED = OFFLINE_OR_RECALL | REPARSE
+_RESERVED_RECORDS = 24
+# On disk 0x40000 is FILE_ATTRIBUTE_EA. The enumeration-only
+# FILE_ATTRIBUTE_RECALL_ON_OPEN reuses the value.
+_BLOCKED = (OFFLINE_OR_RECALL & ~0x40000) | REPARSE
+_INVALID_COMPONENT = re.compile(r"[\\/:\x00]")
 
 
-class NtfsDirectoryScanner:
-    """Expose the prepared tree through the standard directory contract."""
-
-    def __init__(self, path: str, root: Entry, directories: dict[str, tuple[Entry, ...]]):
-        self._path = path
-        self._root = root
-        self._directories = directories
-
-    def root(self, path: str) -> Entry:
-        if ntpath.normpath(path) != self._path:
-            raise NtfsProbeUnavailable("MFT root does not match the authorized scan path")
-        return self._root
-
-    def entries(self, path: str, cancelled: Event):
-        directory = self._directories.get(ntpath.normpath(path))
-        if directory is None:
-            raise NtfsProbeUnavailable("Directory was not authorized by the MFT parity check")
-        for entry in directory:
-            if cancelled.is_set():
-                return
-            yield entry
+def _register_names(children, reference, names):
+    for name in names:
+        if name.namespace == 2:
+            continue
+        text = name.text
+        if text in (".", "..") or _INVALID_COMPONENT.search(text):
+            raise NtfsProbeUnavailable("MFT contains an invalid path component")
+        parent = name.parent.packed()
+        siblings = children.get(parent)
+        if siblings is None:
+            siblings = children[parent] = {}
+        previous = siblings.setdefault(text, reference)
+        if previous == reference:
+            continue
+        if isinstance(previous, tuple):
+            if reference not in previous:
+                siblings[text] = (*previous, reference)
+        else:
+            siblings[text] = (previous, reference)
 
 
 def _index_records(records, cancelled):
     by_reference = {}
     children = {}
+    extensions = {}
+    attribute_lists = {}
+    previous_ordinal = None
+    direction = None
     root = None
     for ordinal, record in records:
-        cancelled_check(cancelled)
+        if previous_ordinal is not None:
+            step = (ordinal > previous_ordinal) - (ordinal < previous_ordinal)
+            if not step or (direction is not None and step != direction):
+                raise NtfsProbeUnavailable("MFT file references are invalid or out of order")
+            direction = step
         if not record.sequence:
-            raise NtfsProbeUnavailable("In-use MFT record has no sequence")
-        reference = FileReference(ordinal, record.sequence)
-        if reference in by_reference:
-            raise NtfsProbeUnavailable("Duplicate MFT file reference")
+            raise NtfsProbeUnavailable("MFT file references are invalid or out of order")
+        previous_ordinal = ordinal
+        reference = (record.sequence << 48) | ordinal
+        if record.base_reference is not None:
+            extensions[reference] = record
+            continue
         by_reference[reference] = record
-        if ordinal == _VOLUME_ROOT_RECORD:
-            if root is not None or not record.directory:
-                raise NtfsProbeUnavailable("MFT volume root is ambiguous")
+        if record.extension_references is not None:
+            attribute_lists[reference] = record.extension_references
+        if ordinal == _VOLUME_ROOT_RECORD and record.directory:
             root = reference
-        for name in record.names:
-            if name.namespace == 2 or (reference == root and name.parent == root):
-                # The DOS alias is not a second result in Win32 enumeration.
-                continue
-            siblings = children.setdefault(name.parent, {})
-            if siblings.setdefault(name.text, reference) != reference:
-                raise NtfsProbeUnavailable("MFT names refer to multiple files")
+        if ordinal >= _RESERVED_RECORDS:
+            _register_names(children, reference, record.names)
     if root is None:
         raise NtfsProbeUnavailable("MFT volume root is missing")
-    return root, by_reference, children
 
-
-def _authorize_ancestors(drive, components, standard, cancelled):
-    current_path = drive + "\\"
-    authorized = standard.root(current_path)
-    for component in components:
+    for reference, record in extensions.items():
         cancelled_check(cancelled)
-        current_path = ntpath.join(current_path, component)
-        authorized = standard.root(current_path)
-    return authorized
+        base_ref = record.base_reference.packed()
+        base = by_reference.get(base_ref)
+        if base is None or not base.has_attribute_list:
+            raise NtfsProbeUnavailable("MFT extension has no matching base record")
+        if base.extension_references is not None and all(ref.packed() != reference for ref in base.extension_references):
+            raise NtfsProbeUnavailable("MFT extension is missing from the base attribute list")
+        if record.reparse_point and not base.reparse_point:
+            by_reference[base_ref] = replace(base, reparse_point=True)
+        if record.base_reference.record_number >= _RESERVED_RECORDS:
+            _register_names(children, base_ref, record.names)
+    for reference, targets in attribute_lists.items():
+        cancelled_check(cancelled)
+        for target in targets:
+            packed = target.packed()
+            extension = extensions.get(packed)
+            if packed != reference and (extension is None or extension.base_reference.packed() != reference):
+                raise NtfsProbeUnavailable("MFT attribute list refers to a missing extension")
+    return root, by_reference, children
 
 
 def _resolve_root(components, root, by_reference, children, cancelled):
     for component in components:
         cancelled_check(cancelled)
-        matches = [
-            reference for name, reference in children.get(root, {}).items()
-            if name.casefold() == component.casefold()
-        ]
-        if len(matches) != 1:
-            raise NtfsProbeUnavailable("Selected directory is absent or ambiguous in MFT")
-        root = matches[0]
-        record = by_reference[root]
-        if not record.directory or record.attributes is None or record.attributes & _BLOCKED:
-            raise NtfsProbeUnavailable("Selected MFT path includes an unverified directory")
+        siblings = children.get(root, {})
+        match = siblings.get(component)
+        if match is None:
+            matches = [ref for name, ref in siblings.items() if name.casefold() == component.casefold()]
+            if len(matches) != 1:
+                raise NtfsProbeUnavailable("Selected directory is absent or ambiguous in MFT")
+            match = matches[0]
+        if isinstance(match, tuple):
+            raise NtfsProbeUnavailable("Selected directory has conflicting MFT references")
+        record = by_reference[match]
+        if not record.directory or record.attributes is None or record.reparse_point or record.attributes & _BLOCKED:
+            raise NtfsProbeUnavailable("Selected path includes an unverified directory or reparse point")
+        root = match
     return root
 
 
-def _validate_entry(entry, record):
-    if record.attributes is None or entry.directory != record.directory:
-        raise NtfsProbeUnavailable("MFT entry kind or attributes differ from Win32")
-    if (
-        entry.skip != bool(record.attributes & _BLOCKED)
-        or entry.link != bool(record.attributes & REPARSE)
-    ):
-        raise NtfsProbeUnavailable("MFT entry traversal flags differ from Win32")
-    if entry.modified != record.modified:
-        raise NtfsProbeUnavailable("MFT entry modification time differs from Win32")
-    if entry.directory or entry.skip:
-        return entry
-    if (
-        entry.error is not None or entry.allocated is None or record.size is None
-        or entry.size != record.size or record.links < 1
-    ):
-        raise NtfsProbeUnavailable("MFT file metadata cannot be verified against Win32")
-    if record.allocation is not None and record.allocation != entry.allocated:
-        raise NtfsProbeUnavailable("MFT file allocation differs from Win32")
-    if bool(entry.identity) != (record.links > 1):
-        raise NtfsProbeUnavailable("MFT hard link count differs from Win32")
-    # Resident data has no on-disk allocation field equivalent to
-    # FileStandardInfo. Keep the allocation observed by the current token.
-    allocated = entry.allocated if record.allocation is None else record.allocation
-    return Entry(entry.name, False, record.size, allocated, record.modified, entry.identity)
+def _resolve_conflict(path, references, metadata, serial):
+    volume, identity = metadata.path_identity(path)
+    reference = int.from_bytes(identity, "little")
+    if volume != serial or reference not in references:
+        raise OSError("MFT name could not be matched by its Win32 file ID")
+    return reference
 
 
-def _track_link(reference, identity, raw_to_windows, windows_to_raw):
-    if raw_to_windows.setdefault(reference, identity) != identity:
-        raise NtfsProbeUnavailable("MFT aliases refer to different Win32 files")
-    if windows_to_raw.setdefault(identity, reference) != reference:
-        raise NtfsProbeUnavailable("Win32 aliases refer to different MFT files")
+def _file_metrics(record, reference, metadata, volume_handle, cache):
+    if record.attributes is not None and record.size is not None:
+        expected_flags = 0
+        if record.attributes & COMPRESSED:
+            expected_flags |= DATA_COMPRESSED
+        if record.attributes & SPARSE:
+            expected_flags |= DATA_SPARSE
+        if record.allocation is not None and not (expected_flags or record.data_flags):
+            return record.size, record.allocation, record.modified
+        if record.resident_data and expected_flags == record.data_flags:
+            if record.data_flags == DATA_COMPRESSED:
+                # The compressed-size query reports the stored resident value.
+                return record.size, record.size, record.modified
+            # NTFS stores the value in its FILE record. FileStandardInfo
+            # accounts for the resident value rounded to its 8-byte layout.
+            if not record.data_flags:
+                return record.size, (record.size + 7) & ~7, record.modified
+    if cache is not None and reference in cache:
+        return cache[reference]
+    size, allocation, modified, _ = metadata.ntfs_metrics(volume_handle, reference)
+    if record.size is not None and size != record.size:
+        raise OSError("File size changed after MFT was read")
+    result = size, allocation, record.modified if record.modified is not None else modified
+    if cache is not None:
+        cache[reference] = result
+    return result
 
 
-def _authorize_tree(path, selected, by_reference, children, standard, cancelled):
-    pending = [(path, selected)]
+def _entry(name, reference, record, serial, metadata, volume_handle, metrics_cache):
+    flags = record.attributes
+    link = record.reparse_point or bool((flags or 0) & REPARSE)
+    blocked = link or bool((flags or 0) & _BLOCKED)
+    if record.directory:
+        if flags is None and not blocked:
+            return Entry(name, True, 0, None, record.modified, skip=True, error="Missing MFT directory attributes")
+        return Entry(name, True, 0, None if blocked else 0, record.modified, skip=blocked, link=link)
+    if blocked:
+        return Entry(name, False, record.size, None, record.modified, skip=True, link=link)
+
+    links = record.links
+    if links > 1 and record.attributes_complete and links == len(record.names):
+        links -= sum(item.namespace == 2 for item in record.names)
+    identity = (serial, reference) if links > 1 else None
+    try:
+        size, allocation, modified = _file_metrics(
+            record, reference, metadata, volume_handle, metrics_cache if identity is not None else None,
+        )
+        return Entry(name, False, size, allocation, modified, identity)
+    except OSError as failure:
+        return Entry(name, False, record.size, None, record.modified, identity, error=str(failure))
+
+
+def _build_tree(path, selected, root, by_reference, children, metadata, serial, volume_handle, cancelled):
+    root_record = by_reference[selected]
+    if root_record.attributes is None or root_record.reparse_point or root_record.attributes & _BLOCKED:
+        raise NtfsProbeUnavailable("MFT scan root is not a traversable directory")
+    model = ScanTree(
+        path, Entry(ntpath.basename(path) or path, True, 0, 0, root_record.modified),
+        defer_aggregation=True,
+    )
+    pending = [(1, selected)]
     seen = {selected}
-    directories = {}
-    raw_to_windows = {}
-    windows_to_raw = {}
+    warnings = deque(maxlen=ERROR_HISTORY)
+    errors = skipped = 0
+    metrics_cache = {}
+    # A stale parent sequence can leave names detached after a live mutation.
+    # Surface that uncertainty on a volume scan instead of attaching them by ordinal.
+    detached = {}
+    orphaned = 0
+    for parent, entries in children.items():
+        if parent not in by_reference or not by_reference[parent].directory:
+            ordinal = parent & ((1 << 48) - 1)
+            orphaned += len(entries)
+            detached[ordinal] = detached.get(ordinal, 0) + len(entries)
+    if selected != root:
+        orphaned = 0
+    if orphaned:
+        errors += 1
+        warnings.append({"node_id": 1, "message": f"{orphaned} MFT names have an unavailable parent reference"})
     while pending:
-        cancelled_check(cancelled)
-        parent_path, parent = pending.pop()
-        candidates = children.get(parent, {})
-        entries = []
-        for observed in standard.entries(parent_path, cancelled):
+        node_id, parent = pending.pop()
+        failed = parent == root and bool(orphaned)
+        if selected != root and (count := detached.get(parent & ((1 << 48) - 1))):
+            errors += 1
+            failed = True
+            warnings.append({"node_id": node_id, "message": f"{count} MFT names have an older or unavailable parent reference"})
+        for name, reference in children.get(parent, {}).items():
             cancelled_check(cancelled)
-            reference = candidates.get(observed.name)
-            if reference is None:
-                raise NtfsProbeUnavailable("Win32 found an entry missing from the MFT namespace")
-            entry = _validate_entry(observed, by_reference[reference])
+            if isinstance(reference, tuple):
+                try:
+                    reference = _resolve_conflict(ntpath.join(model.path(node_id), name), reference, metadata, serial)
+                except OSError:
+                    errors += 1
+                    failed = True
+                    warnings.append({"node_id": node_id, "message": f"{name}: conflicting MFT references"})
+                    continue
+            record = by_reference[reference]
+            entry = _entry(name, reference, record, serial, metadata, volume_handle, metrics_cache)
             if entry.directory and not entry.skip:
                 if reference in seen:
-                    raise NtfsProbeUnavailable("MFT contains a repeated directory reference")
+                    errors += 1
+                    failed = True
+                    warnings.append({"node_id": node_id, "message": f"{name}: repeated MFT directory reference"})
+                    continue
                 seen.add(reference)
-                pending.append((ntpath.join(parent_path, entry.name), reference))
-            if entry.identity is not None:
-                _track_link(reference, entry.identity, raw_to_windows, windows_to_raw)
-            entries.append(entry)
-        directories[parent_path] = tuple(entries)
+                pending.append((len(model.nodes), reference))
+            model.add(node_id, entry)
+            skipped += entry.skip
+            if entry.error is not None:
+                errors += 1
+                warnings.append({"node_id": node_id, "message": f"{name}: {entry.error}"})
+        model.finish_directory(node_id, failed)
+        cancelled_check(cancelled)
+    model.aggregate_prepared(cancelled)
     cancelled_check(cancelled)
-    return directories
+    return PreparedScan(model, skipped, errors, tuple(warnings))
 
 
 def prepare_ntfs_scanner(path: str, cancelled: Event):
-    """Build a private candidate and prove its published entries with Win32.
-
-    Preparation deliberately runs a Standard parity pass, so this provider
-    is suitable for live correctness checks rather than production speed.
-    """
     path = ntpath.normpath(path)
-    drive, _ = ntpath.splitdrive(path)
-    if not re.fullmatch(r"[a-zA-Z]:", drive) or not ntpath.isabs(path):
+    drive, remainder = ntpath.splitdrive(path)
+    if not re.fullmatch(r"[a-zA-Z]:", drive) or not remainder.startswith("\\"):
         raise NtfsProbeUnavailable("MFT requires an absolute local-drive path")
-    remainder = path[len(drive) + 1:]
-    components = remainder.split("\\") if remainder else ()
-
+    components = remainder[1:].split("\\") if len(remainder) > 1 else ()
     cancelled_check(cancelled)
     try:
-        standard = StandardScanner()
-        # A check of the final path alone could follow an intermediate junction.
-        _authorize_ancestors(drive, components, standard, cancelled)
-        with read_mft_records(drive, cancelled) as (_, records):
-            root, by_reference, children = _index_records(records, cancelled)
-        selected = _resolve_root(components, root, by_reference, children, cancelled)
-        root_entry = _authorize_ancestors(drive, components, standard, cancelled)
-        _validate_entry(root_entry, by_reference[selected])
-        directories = _authorize_tree(path, selected, by_reference, children, standard, cancelled)
-        return NtfsDirectoryScanner(path, root_entry, directories)
+        with _open_volume(drive) as volume:
+            metadata = WindowsMetadata()
+            try:
+                with read_mft_records(drive, cancelled, structural=True, volume=volume) as (geometry, records):
+                    index = _index_records(records, cancelled)
+            except NtfsRawReadUnsupported:
+                index = None
+            if index is None:
+                # Restart with an empty index after the raw iterator has unwound.
+                cancelled_check(cancelled)
+                with read_mft_records(
+                    drive, cancelled, structural=True, volume=volume, ioctl_only=True,
+                ) as (geometry, records):
+                    index = _index_records(records, cancelled)
+            root, by_reference, children = index
+            selected = _resolve_root(components, root, by_reference, children, cancelled)
+            if components:
+                try:
+                    _resolve_conflict(path, (selected,), metadata, geometry.serial)
+                except OSError as error:
+                    raise NtfsProbeUnavailable("Win32 could not confirm the selected NTFS directory reference") from error
+            return _build_tree(
+                path, selected, root, by_reference, children, metadata, geometry.serial, volume[1], cancelled,
+            )
     except OSError as error:
         code = getattr(error, "winerror", None) or error.errno
-        raise NtfsProbeUnavailable(f"MFT volume or Win32 parity access failed (OS error {code})") from error
+        raise NtfsProbeUnavailable(f"Read-only MFT volume access failed (OS error {code})") from error

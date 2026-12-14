@@ -1,7 +1,8 @@
 """Bounded read-only NTFS record inspection and metadata decoding."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import lru_cache
 import os
 import re
 import struct
@@ -15,10 +16,16 @@ _REFERENCE_INDEX_MASK = (1 << 48) - 1
 _FSCTL_GET_NTFS_VOLUME_DATA = 0x90064
 _FSCTL_GET_NTFS_FILE_RECORD = 0x90068
 _RECORD_OUTPUT_HEADER = struct.Struct("<QI")
+DATA_COMPRESSED = 0x0001
+DATA_SPARSE = 0x8000
 
 
 class NtfsProbeUnavailable(ValueError):
     """The probe cannot safely interpret this volume or record."""
+
+
+class NtfsRawReadUnsupported(NtfsProbeUnavailable):
+    """A raw read failed and the structural scan can restart via record IOCTL."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +36,12 @@ class FileReference:
     @classmethod
     def unpack(cls, value):
         return cls(value & _REFERENCE_INDEX_MASK, value >> 48)
+
+    def packed(self):
+        return (self.sequence << 48) | self.record_number
+
+
+_name_parent = lru_cache(maxsize=65_536)(FileReference.unpack)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +62,13 @@ class FileRecord:
     size: int | None = None
     allocation: int | None = None
     data_runs: tuple[tuple[int, int], ...] = ()
+    base_reference: FileReference | None = None
+    attributes_complete: bool = True
+    has_attribute_list: bool = False
+    extension_references: tuple[FileReference, ...] | None = None
+    resident_data: bool = False
+    data_flags: int = 0
+    reparse_point: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,11 +108,12 @@ def decode_volume_geometry(data: bytes) -> VolumeGeometry:
     return VolumeGeometry(serial, sector, cluster, record, (major, minor), clusters, valid, start)
 
 
-def decode_file_record(data: bytes, *, protected: bool, include_runs=False) -> FileRecord:
+def decode_file_record(data: bytes, *, protected: bool, include_runs=False, structural=False) -> FileRecord:
     """Decode metadata from a standalone in-use record segment.
 
     Set protected for disk bytes with update-sequence marks intact. Use false
     only if the caller knows the source already restored the sector tails.
+    Structural mode keeps names and references for incomplete multi-record files.
     """
     size = len(data)
     if (
@@ -114,21 +135,35 @@ def decode_file_record(data: bytes, *, protected: bool, include_runs=False) -> F
         raise NtfsProbeUnavailable("Invalid FILE record bounds")
     if not flags & 1:
         raise NtfsProbeUnavailable("FILE record is not in use")
-    if base:
+    if structural and include_runs:
+        raise ValueError("MFT extent bootstrapping requires complete attributes")
+    if base and not structural:
         raise NtfsProbeUnavailable("Extension FILE records require attribute-list resolution")
+    base_reference = FileReference.unpack(base) if base else None
+    if base_reference is not None and not base_reference.sequence:
+        raise NtfsProbeUnavailable("Invalid extension base reference")
     if protected:
-        data = _apply_update_sequence(data, first_attribute)
+        data = _apply_update_sequence(data, first_attribute, used)
 
     names = []
     attributes, modified, logical_bytes, allocated_bytes = None, None, None, None
     runs = ()
+    has_attribute_list = False
+    extension_references = None
+    resident_data = False
+    data_flags = 0
+    reparse = False
     offset = first_attribute
     while offset + 4 <= used:
         (attribute_type,) = struct.unpack_from("<I", data, offset)
         if attribute_type == 0xFFFFFFFF:
+            complete = base_reference is None and not has_attribute_list
             return FileRecord(
-                sequence, bool(flags & 2), tuple(names), attributes, modified,
-                links, logical_bytes, allocated_bytes, runs,
+                sequence, bool(flags & 2), tuple(names),
+                attributes | 0x400 if reparse and attributes is not None else attributes, modified,
+                links, logical_bytes if complete else None, allocated_bytes if complete else None, runs,
+                base_reference, complete, has_attribute_list, extension_references,
+                resident_data and complete, data_flags if complete else 0, reparse,
             )
         if offset + 16 > used:
             raise NtfsProbeUnavailable("Truncated attribute header")
@@ -137,48 +172,71 @@ def decode_file_record(data: bytes, *, protected: bool, include_runs=False) -> F
         if length < minimum or length % 8 or offset + length > used or form not in (0, 1):
             raise NtfsProbeUnavailable("Invalid attribute bounds or form")
         if attribute_type == 0x20:
-            raise NtfsProbeUnavailable("Attribute lists require resolving other FILE records")
-        if attribute_type == 0x10:
+            if not structural:
+                raise NtfsProbeUnavailable("Attribute lists require resolving other FILE records")
+            if has_attribute_list or base_reference is not None or attribute_name_length:
+                raise NtfsProbeUnavailable("Unexpected ATTRIBUTE_LIST attribute")
+            has_attribute_list = True
+            if form == 0:
+                start, value_length = _resident_bounds(data, offset, length, 26, "ATTRIBUTE_LIST")
+                extension_references = _decode_attribute_references(
+                    data[start:start + value_length],
+                )
+        elif attribute_type == 0xC0:
+            reparse = True
+        elif attribute_type == 0x10:
             if form or attribute_name_length or attributes is not None:
                 raise NtfsProbeUnavailable("Unexpected STANDARD_INFORMATION attribute")
-            value = _resident_value(data, offset, length, 36, "STANDARD_INFORMATION")
-            stamp = struct.unpack_from("<Q", value, 8)[0]
+            start, _ = _resident_bounds(data, offset, length, 36, "STANDARD_INFORMATION")
+            stamp = struct.unpack_from("<Q", data, start + 8)[0]
             modified = stamp // 10_000 - 11_644_473_600_000 if stamp else None
-            attributes = struct.unpack_from("<I", value, 32)[0]
-        if attribute_type == 0x30:
+            attributes = struct.unpack_from("<I", data, start + 32)[0]
+        elif attribute_type == 0x30:
             if form != 0 or attribute_name_length:
                 raise NtfsProbeUnavailable("Unexpected FILE_NAME attribute form")
             value_length, value_offset = struct.unpack_from("<IH", data, offset + 16)
             if value_offset < 24 or value_length < 66 or value_offset + value_length > length:
                 raise NtfsProbeUnavailable("Invalid FILE_NAME attribute bounds")
             start = offset + value_offset
-            parent = FileReference.unpack(struct.unpack_from("<Q", data, start)[0])
+            parent = _name_parent(struct.unpack_from("<Q", data, start)[0])
             name_length, namespace = struct.unpack_from("<BB", data, start + 64)
             name_end = 66 + 2 * name_length
             if not name_length or name_end > value_length or namespace > 3:
                 raise NtfsProbeUnavailable("Invalid FILE_NAME name or namespace")
             name = data[start + 66:start + name_end].decode("utf-16-le", errors="surrogatepass")
             names.append(RecordName(parent, name, namespace))
-        if attribute_type == 0x80 and not attribute_name_length:
+        elif (
+            attribute_type == 0x80 and not attribute_name_length
+            and base_reference is None and not has_attribute_list
+        ):
             if logical_bytes is not None:
                 raise NtfsProbeUnavailable("Multiple unnamed DATA segments require resolution")
             attribute_flags = struct.unpack_from("<H", data, offset + 12)[0]
-            if attribute_flags & ~(0x8001):
+            if attribute_flags & ~(DATA_COMPRESSED | DATA_SPARSE):
                 raise NtfsProbeUnavailable("Unsupported unnamed DATA flags")
+            data_flags = attribute_flags
             if form == 0:
-                if attribute_flags:
+                # Windows may retain compression or sparse flags on DATA
+                # after it becomes resident. Keep the flags for metric selection.
+                if attribute_flags and not structural:
                     raise NtfsProbeUnavailable("Unexpected resident DATA flags")
-                logical_bytes = len(_resident_value(data, offset, length, 0, "DATA"))
+                _, logical_bytes = _resident_bounds(data, offset, length, 0, "DATA")
+                resident_data = True
                 # FILE_STANDARD_INFO convention for resident data is not
                 # inferred from the on-disk resident value length.
             else:
-                lowest, highest, mapping = struct.unpack_from("<QQH", data, offset + 16)
-                if lowest or highest >= _REFERENCE_INDEX_MASK or not 64 <= mapping < length:
+                lowest, highest, mapping = struct.unpack_from("<QqH", data, offset + 16)
+                if lowest or not -1 <= highest < _REFERENCE_INDEX_MASK or not 64 <= mapping < length:
                     raise NtfsProbeUnavailable("Invalid or extended unnamed DATA mapping")
                 allocated_bytes, logical_bytes, initialized = struct.unpack_from("<QQQ", data, offset + 40)
                 if initialized > logical_bytes or logical_bytes >= 1 << 63 or allocated_bytes >= 1 << 63:
                     raise NtfsProbeUnavailable("Invalid unnamed DATA lengths")
-                if attribute_flags:
+                if highest == -1:
+                    # An empty nonresident stream ends its mapping pairs immediately.
+                    if (include_runs or attribute_flags or allocated_bytes or logical_bytes
+                            or initialized or data[offset + mapping] != 0):
+                        raise NtfsProbeUnavailable("Invalid empty unnamed DATA mapping")
+                elif attribute_flags:
                     if mapping < 72 or include_runs:
                         raise NtfsProbeUnavailable("Unsupported sparse or compressed DATA mapping")
                     allocated_bytes = struct.unpack_from("<Q", data, offset + 64)[0]
@@ -192,12 +250,31 @@ def decode_file_record(data: bytes, *, protected: bool, include_runs=False) -> F
     raise NtfsProbeUnavailable("Missing FILE record attribute terminator")
 
 
-def _resident_value(data, offset, length, minimum, name):
+def _decode_attribute_references(data):
+    offset = 0
+    references = {}
+    while offset < len(data):
+        if len(data) - offset < 26:
+            raise NtfsProbeUnavailable("Truncated attribute list entry")
+        kind, length, name_length, name_offset = struct.unpack_from("<IHBB", data, offset)
+        if (
+            not 0 < kind < 0xFFFFFFFF or not 26 <= length <= len(data) - offset or length % 8
+            or (name_length and (name_offset < 26 or name_offset + 2 * name_length > length))
+        ):
+            raise NtfsProbeUnavailable("Invalid attribute list entry bounds")
+        reference = FileReference.unpack(struct.unpack_from("<Q", data, offset + 16)[0])
+        if not reference.sequence:
+            raise NtfsProbeUnavailable("Invalid attribute list sequence")
+        references[reference] = None
+        offset += length
+    return tuple(references)
+
+
+def _resident_bounds(data, offset, length, minimum, name):
     value_length, value_offset = struct.unpack_from("<IH", data, offset + 16)
     if value_offset < 24 or value_length < minimum or value_offset + value_length > length:
         raise NtfsProbeUnavailable(f"Invalid {name} attribute bounds")
-    start = offset + value_offset
-    return data[start:start + value_length]
+    return offset + value_offset, value_length
 
 
 def _decode_data_runs(data, expected_clusters):
@@ -226,7 +303,7 @@ def _decode_data_runs(data, expected_clusters):
     raise NtfsProbeUnavailable("Missing MFT mapping terminator")
 
 
-def _apply_update_sequence(data, first_attribute):
+def _apply_update_sequence(data, first_attribute, used=None):
     offset, count = struct.unpack_from("<HH", data, 4)
     end = offset + 2 * count
     if (
@@ -237,22 +314,38 @@ def _apply_update_sequence(data, first_attribute):
     ):
         raise NtfsProbeUnavailable("Invalid update-sequence array")
     sequence = data[offset:offset + 2]
-    restored = bytearray(data)
+    if count == 3 and used is not None:
+        # A 1 KiB FILE segment has two protected sector tails. Both
+        # marks must match even when decoding touches only one sector.
+        if data[510:512] != sequence or data[1022:1024] != sequence:
+            raise NtfsProbeUnavailable("FILE record update-sequence mismatch")
+        if used <= 510:
+            return data
+        restored = bytearray(data)
+        restored[510:512] = data[offset + 2:offset + 4]
+        if used > 1022:
+            restored[1022:1024] = data[offset + 4:offset + 6]
+        return restored
+    restore = used is None or used > _SEQUENCE_STRIDE - 2
+    restored = bytearray(data) if restore else None
     for sector in range(1, count):
         tail = sector * _SEQUENCE_STRIDE - 2
         if data[tail:tail + 2] != sequence:
             raise NtfsProbeUnavailable("FILE record update-sequence mismatch")
-        replacement = offset + 2 * sector
-        restored[tail:tail + 2] = data[replacement:replacement + 2]
-    return bytes(restored)
+        if restored is not None:
+            replacement = offset + 2 * sector
+            restored[tail:tail + 2] = data[replacement:replacement + 2]
+    return restored if restored is not None else data
 
 
-def decode_record_reply(data: bytes, geometry: VolumeGeometry, record_number: int) -> tuple[FileReference, bytes]:
+def decode_record_reply(
+    data: bytes, geometry: VolumeGeometry, record_number: int, *, downward=False,
+) -> tuple[FileReference, bytes]:
     if len(data) < _RECORD_OUTPUT_HEADER.size:
         raise NtfsProbeUnavailable("Truncated NTFS record reply")
     packed_reference, length = _RECORD_OUTPUT_HEADER.unpack_from(data)
     reference = FileReference.unpack(packed_reference)
-    if reference.record_number != record_number:
+    if reference.record_number > record_number or (not downward and reference.record_number != record_number):
         # FSCTL can return the closest in-use record at or below the request.
         raise NtfsProbeUnavailable("The requested record number was not returned")
     end = _RECORD_OUTPUT_HEADER.size + length
@@ -310,11 +403,11 @@ def _open_volume(drive):
         kernel.CloseHandle(device)
 
 
-def _read_record_ioctl(ioctl, geometry, record_number):
+def _read_record_ioctl(ioctl, geometry, record_number, *, downward=False):
     request = struct.pack("<Q", record_number)
     # The documented buffer calculation includes C structure tail padding.
     reply = ioctl(_FSCTL_GET_NTFS_FILE_RECORD, request, 15 + geometry.bytes_per_record)
-    return decode_record_reply(reply, geometry, record_number)
+    return decode_record_reply(reply, geometry, record_number, downward=downward)
 
 
 def read_test_volume_record(drive: str, record_number: int) -> tuple[VolumeGeometry, FileReference, bytes]:
@@ -328,14 +421,15 @@ def read_test_volume_record(drive: str, record_number: int) -> tuple[VolumeGeome
 
 
 @contextmanager
-def read_mft_records(drive, cancelled, *, record_limit=None):
-    """Yield volume geometry and decoded in-use records from the raw MFT."""
+def read_mft_records(drive, cancelled, *, record_limit=None, structural=False, volume=None, ioctl_only=False):
+    """Yield volume geometry and decoded in-use MFT records."""
     if record_limit is not None and (type(record_limit) is not int or record_limit < 1):
         raise ValueError("Invalid NTFS sample limit")
-    import ctypes
-    from ctypes import wintypes
+    allow_ioctl = structural and record_limit is None
+    if ioctl_only and not allow_ioctl:
+        raise ValueError("Record IOCTL requires an unlimited structural scan")
 
-    with _open_volume(drive) as (kernel, device, ioctl):
+    with (_open_volume(drive) if volume is None else nullcontext(volume)) as (kernel, device, ioctl):
         geometry = decode_volume_geometry(ioctl(_FSCTL_GET_NTFS_VOLUME_DATA, b"", 4096))
         sector, record = geometry.bytes_per_sector, geometry.bytes_per_record
         cluster, valid = geometry.bytes_per_cluster, geometry.mft_valid_bytes
@@ -348,42 +442,70 @@ def read_mft_records(drive, cancelled, *, record_limit=None):
             raise NtfsProbeUnavailable("Unsupported geometry or oversized MFT")
         cancelled_check(cancelled)
 
-        kernel.SetFilePointerEx.argtypes = [wintypes.HANDLE, ctypes.c_int64, ctypes.c_void_p, wintypes.DWORD]
-        kernel.SetFilePointerEx.restype = wintypes.BOOL
-        kernel.ReadFile.argtypes = [
-            wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
-            ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
-        ]
-        kernel.ReadFile.restype = wintypes.BOOL
-        storage = ctypes.create_string_buffer(_MFT_BATCH_BYTES + sector - 1)
-        aligned = (ctypes.addressof(storage) + sector - 1) & -sector
+        if not ioctl_only:
+            read_bytes = _raw_mft_reader(kernel, device, geometry, cancelled, allow_ioctl=allow_ioctl)
+            reference, ioctl_header = _read_record_ioctl(ioctl, geometry, 0)
+            try:
+                header_bytes = read_bytes(geometry.mft_start_cluster * cluster, record)
+            except NtfsRawReadUnsupported:
+                # The driver supports record IOCTL but rejected the raw header read.
+                del read_bytes
+            else:
+                header = _validated_mft_header(geometry, reference, ioctl_header, header_bytes)
+                yield geometry, _iter_records(
+                    geometry, header.data_runs, header_bytes, read_bytes, cancelled, record_limit, structural,
+                )
+                current = decode_volume_geometry(ioctl(_FSCTL_GET_NTFS_VOLUME_DATA, b"", 4096))
+                if current != geometry or read_bytes(geometry.mft_start_cluster * cluster, record) != header_bytes:
+                    raise NtfsProbeUnavailable("MFT geometry or extent map changed during the scan")
+                return
 
-        def read_bytes(offset, length):
-            cancelled_check(cancelled)
-            if (
-                offset < 0 or offset % sector or not 0 < length <= _MFT_BATCH_BYTES
-                or length % sector or offset + length > geometry.total_clusters * cluster
-                or offset + length >= 1 << 63
-            ):
-                raise NtfsProbeUnavailable("MFT read outside the aligned volume range")
-            if not kernel.SetFilePointerEx(device, offset, None, 0):
-                raise ctypes.WinError(ctypes.get_last_error())
-            actual = wintypes.DWORD()
-            if not kernel.ReadFile(device, aligned, length, ctypes.byref(actual), None):
-                raise ctypes.WinError(ctypes.get_last_error())
-            if actual.value != length:
-                raise NtfsProbeUnavailable("Short read from the MFT extent")
-            return ctypes.string_at(aligned, length)
-
-        reference, ioctl_header = _read_record_ioctl(ioctl, geometry, 0)
-        header_bytes = read_bytes(geometry.mft_start_cluster * cluster, record)
-        header = _validated_mft_header(geometry, reference, ioctl_header, header_bytes)
-        yield geometry, _iter_records(
-            geometry, header.data_runs, header_bytes, read_bytes, cancelled, record_limit,
-        )
+        yield geometry, _iter_ioctl_records(geometry, ioctl, cancelled)
         current = decode_volume_geometry(ioctl(_FSCTL_GET_NTFS_VOLUME_DATA, b"", 4096))
-        if current != geometry or read_bytes(geometry.mft_start_cluster * cluster, record) != header_bytes:
-            raise NtfsProbeUnavailable("MFT geometry or extent map changed during the scan")
+        if current != geometry:
+            raise NtfsProbeUnavailable("MFT geometry changed during record enumeration")
+
+
+def _raw_mft_reader(kernel, device, geometry, cancelled, *, allow_ioctl):
+    import ctypes
+    from ctypes import wintypes
+
+    sector, cluster = geometry.bytes_per_sector, geometry.bytes_per_cluster
+    kernel.SetFilePointerEx.argtypes = [wintypes.HANDLE, ctypes.c_int64, ctypes.c_void_p, wintypes.DWORD]
+    kernel.SetFilePointerEx.restype = wintypes.BOOL
+    kernel.ReadFile.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    kernel.ReadFile.restype = wintypes.BOOL
+    storage = ctypes.create_string_buffer(_MFT_BATCH_BYTES + sector - 1)
+
+    def raw_io_error():
+        code = ctypes.get_last_error()
+        error = ctypes.WinError(code)
+        if allow_ioctl and code in (1, 50):
+            raise NtfsRawReadUnsupported("Driver does not support raw MFT reads") from error
+        raise error
+
+    def read_bytes(offset, length):
+        cancelled_check(cancelled)
+        if (
+            offset < 0 or offset % sector or not 0 < length <= _MFT_BATCH_BYTES
+            or length % sector or offset + length > geometry.total_clusters * cluster
+            or offset + length >= 1 << 63
+        ):
+            raise NtfsProbeUnavailable("MFT read outside the aligned volume range")
+        if not kernel.SetFilePointerEx(device, offset, None, 0):
+            raw_io_error()
+        actual = wintypes.DWORD()
+        aligned = (ctypes.addressof(storage) + sector - 1) & -sector
+        if not kernel.ReadFile(device, aligned, length, ctypes.byref(actual), None):
+            raw_io_error()
+        if actual.value != length:
+            raise NtfsProbeUnavailable("Short read from the MFT extent")
+        return ctypes.string_at(aligned, length)
+
+    return read_bytes
 
 
 def _validated_mft_header(geometry, reference, ioctl_bytes, disk_bytes):
@@ -421,7 +543,7 @@ def _validate_extents(runs, geometry):
         raise NtfsProbeUnavailable("MFT extents do not cover the initialized stream")
 
 
-def _iter_records(geometry, runs, header, read_bytes, cancelled, record_limit=None):
+def _iter_records(geometry, runs, header, read_bytes, cancelled, record_limit=None, structural=False):
     record, cluster = geometry.bytes_per_record, geometry.bytes_per_cluster
     remaining = geometry.mft_valid_bytes
     if record_limit is not None:
@@ -438,7 +560,7 @@ def _iter_records(geometry, runs, header, read_bytes, cancelled, record_limit=No
                     raise NtfsProbeUnavailable("MFT base changed before the scan")
                 if data[:4] == b"FILE":
                     if struct.unpack_from("<H", data, 22)[0] & 1:
-                        yield number, decode_file_record(data, protected=True)
+                        yield number, decode_file_record(data, protected=True, structural=structural)
                 elif any(data):
                     raise NtfsProbeUnavailable("Non-FILE record in the initialized MFT")
                 number += 1
@@ -446,3 +568,15 @@ def _iter_records(geometry, runs, header, read_bytes, cancelled, record_limit=No
         if not remaining:
             return
     raise NtfsProbeUnavailable("Truncated MFT stream")
+
+
+def _iter_ioctl_records(geometry, ioctl, cancelled):
+    ordinal = geometry.mft_valid_bytes // geometry.bytes_per_record - 1
+    while ordinal >= 0:
+        cancelled_check(cancelled)
+        reference, data = _read_record_ioctl(ioctl, geometry, ordinal, downward=True)
+        record = decode_file_record(data, protected=False, structural=True)
+        if reference.sequence and reference.sequence != record.sequence:
+            raise NtfsProbeUnavailable("NTFS record sequence changed during record enumeration")
+        yield reference.record_number, record
+        ordinal = reference.record_number - 1

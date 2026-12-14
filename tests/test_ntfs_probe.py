@@ -116,6 +116,12 @@ class NtfsProbeTests(unittest.TestCase):
                 with self.assertRaisesRegex(NtfsProbeUnavailable, reason):
                     decode_file_record(data, protected=False)
 
+    def test_decodes_reparse_point_flag_in_extension_without_standard_information(self):
+        data = _record([_attribute(0xC0, struct.pack("<IHH", 0xA0000003, 0, 0))], base=(1 << 48) | 50)
+        decoded = decode_file_record(data, protected=False, structural=True)
+        self.assertTrue(decoded.reparse_point)
+        self.assertIsNone(decoded.attributes)
+
     def test_rejects_invalid_record_or_attribute_bounds(self):
         data = _record([_name_attribute(5, 2, "root", 1)])
         cases = []

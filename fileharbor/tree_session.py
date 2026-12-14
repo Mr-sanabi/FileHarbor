@@ -8,14 +8,13 @@ from queue import Queue
 from threading import Event, RLock, Thread, current_thread
 
 from .ntfs_probe import NtfsProbeUnavailable
-from .tree_model import SORT_FIELDS, ScanTree
+from .tree_model import ERROR_HISTORY, SORT_FIELDS, PreparedScan, ScanTree
 from .tree_scan import StandardScanner
 
 
 PAGE_LIMIT = 256
 CHANGE_HISTORY = 128
 CHANGE_LIMIT = 1024
-ERROR_HISTORY = 20
 
 
 @dataclass(slots=True)
@@ -186,8 +185,17 @@ class TreeScanSession:
                 # The candidate prepares and validates its data while private.
                 # A fallback must happen before the model or any rows exist.
                 candidate = self._prepare_mft(run.path, run.cancelled)
-                if run.cancelled.is_set():
-                    return
+                with self._lock:
+                    if run.cancelled.is_set():
+                        return
+                    if isinstance(candidate, PreparedScan):
+                        run.model = candidate.model
+                        run.skipped = candidate.skipped
+                        run.errors = candidate.errors
+                        run.warnings.extend(candidate.warnings)
+                        run.scanner = "MFT"
+                        self._publish(run)
+                        return
                 root = candidate.root(run.path)
                 scanner, scanner_name = candidate, "MFT"
             except NtfsProbeUnavailable as error:

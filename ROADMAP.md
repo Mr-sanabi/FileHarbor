@@ -25,7 +25,7 @@
 |---|---|---|
 | M3.1 — Profiling & Bottleneck Analysis | PROFILED · PARITY OPEN | Измерены сканер, модель и WebView2. Атрибуция разницы по каталогам ожидает сопоставимого отчёта TreeSize. |
 | M3.2 — Standard Scanner Optimization | COMPLETED | FindFirstFileExW Basic + Large Fetch прошёл A/B на фикстуре и регрессионные тесты. |
-| M3.3 — NTFS/MFT Scanner | IN PROGRESS | Пакетное чтение проверено на первых шести записях C:. Экспериментальный поставщик подключён через отдельный флаг. Полный обход, паритет метрик и сравнение скорости остаются открыты. |
+| M3.3 — NTFS/MFT Scanner | IN PROGRESS | Независимый read-only MFT завершил полный скан C: и D: в живой серии. Добавлены повторный запуск через IOCTL при позднем отказе сырого чтения и тест reparse в расширении FILE-записи. Область C: остаётся на проверке. |
 | M3.4 — Memory & Data Model Optimization | COMPLETED | Раздельные записи файлов и папок, −6,63% working set на 350 000 файлах, совпадающий результат. |
 | M3.5 — Frontend & Data Transfer Optimization | COMPLETED | Первый опрос ускорил появление первой строки на малой фикстуре. DOM и размер страницы остались ограниченными. |
-| M3.6 — Final Benchmarking & Validation | PARTIALLY VALIDATED | Пройдены стандартные проверки и серия C:. Сопоставимые прогоны MFT, TreeSize и FreeSize остаются открыты. |
+| M3.6 — Final Benchmarking & Validation | PARTIALLY VALIDATED | Два замера MFT на C: уложились в 30 с, на D: — в 10 с. Метрики сверены на NTFS-фикстуре и на общих путях D:. Полный разбор разницы путей C: и сопоставимые прогоны с TreeSize и FreeSize остаются открыты. |

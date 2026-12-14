@@ -77,9 +77,11 @@ def main():
     parser.add_argument("--debug", action="store_true", help="Enable webview developer tools.")
     parser.add_argument("--software-rendering", action="store_true",
                         help="Diagnostic only: disable WebView2 GPU acceleration for this process.")
-    parser.add_argument("--experimental-mft", action="store_true",
-                        help="Validate the read-only MFT provider against Standard before use.")
+    parser.add_argument("--mft", "--experimental-mft", dest="experimental_mft", action="store_true",
+                        help="Use the read-only NTFS MFT scanner with explicitly elevated Windows access.")
     args = parser.parse_args()
+    if args.experimental_mft and args.database is not None:
+        parser.error("MFT analysis does not open a catalog database.")
     entrypoint = ROOT / "frontend" / "dist" / "index.html"
     if not entrypoint.is_file():
         parser.error("Frontend is not built. Run npm install and npm run build inside frontend/.")
@@ -91,6 +93,9 @@ def main():
         print("FileHarbor: software rendering diagnostic enabled for this launch.", flush=True)
     import webview
 
+    if args.experimental_mft:
+        run_window(webview, entrypoint, args, None)
+        return
     with ExitStack() as stack:
         database = args.database
         if database is None:
@@ -102,24 +107,25 @@ def main():
 def run_window(webview, entrypoint, args, database):
     from .tree_session import TreeScanSession
 
-    roots = args.scan_root if args.scan_root else local_roots()
-    application = Application(
-        database, roots, default_exclusions(roots, ROOT),
-        folder_roots=[*roots, *user_collection_roots()],
-    )
+    application = None
     if args.experimental_mft:
         from .ntfs_scanner import prepare_ntfs_scanner
 
         tree = TreeScanSession(prepare_mft=prepare_ntfs_scanner)
     else:
+        roots = args.scan_root if args.scan_root else local_roots()
+        application = Application(
+            database, roots, default_exclusions(roots, ROOT),
+            folder_roots=[*roots, *user_collection_roots()],
+        )
         tree = TreeScanSession()
 
     def close():
-        return tree.close() and application.close()
+        return tree.close() and (application is None or application.close())
 
     try:
         window = webview.create_window(
-            "FileHarbor", str(entrypoint), js_api=DesktopApi(application),
+            "FileHarbor", str(entrypoint), js_api=DesktopApi(application) if application is not None else None,
             width=1320, height=860, min_size=MIN_WINDOW_SIZE, background_color="#f0f3f5",
             easy_drag=False,
         )
@@ -129,13 +135,17 @@ def run_window(webview, entrypoint, args, database):
             tree, window, webview.FileDialog.FOLDER,
             initial_path=args.scan_root[0] if args.scan_root else None,
         ).expose()
-        # Different browser flags cannot share a running WebView2 profile.
-        profile = "webview-software" if args.software_rendering else "webview"
+        # Elevated and regular windows can run together, as can different
+        # browser flags. Each mode needs its own active WebView2 profile.
+        profile = "webview-mft" if args.experimental_mft else "webview"
+        if args.software_rendering:
+            profile += "-software"
         webview.start(gui="edgechromium", http_server=True, debug=args.debug,
                       private_mode=True, storage_path=str(ROOT / ".cache" / profile))
     except BaseException:
         tree.close()
-        application.abort()
+        if application is not None:
+            application.abort()
         raise
     else:
         close()

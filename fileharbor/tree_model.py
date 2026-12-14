@@ -6,6 +6,15 @@ import os
 
 
 SORT_FIELDS = {"name", "size", "allocated", "files", "folders", "percentage", "modified"}
+ERROR_HISTORY = 20
+
+
+@dataclass(slots=True)
+class PreparedScan:
+    model: "ScanTree"
+    skipped: int
+    errors: int
+    warnings: tuple[dict, ...]
 
 
 @dataclass(slots=True)
@@ -85,12 +94,13 @@ class HardLinkGroup:
 
 
 class ScanTree:
-    def __init__(self, path, root):
+    def __init__(self, path, root, *, defer_aggregation=False):
         self.root_path = path
         self.nodes = [None, Node.from_entry(None, root)]
         self.hardlinks = {}
         self.changed = set()
         self._sort_cache = OrderedDict()
+        self._defer_aggregation = defer_aggregation
 
     def get(self, node_id):
         if type(node_id) is not int or not 1 <= node_id < len(self.nodes):
@@ -132,9 +142,11 @@ class ScanTree:
         if parent.children is None:
             parent.children = []
         parent.children.append(node_id)
-        self.changed.add(parent_id)
         if node.identity is not None:
             self._assign_hardlink(node_id, node, entry.allocated)
+        if self._defer_aggregation:
+            return
+        self.changed.add(parent_id)
         self._apply(parent_id, Delta(
             node.size, node.allocated, node.missing_size, node.missing_allocation,
             node.measured_allocations,
@@ -181,7 +193,8 @@ class ScanTree:
         old_owner.missing_allocation = old_missing
         old_owner.measured_allocations = old_measured
         self._touch(old_owner)
-        self._apply(old_owner.parent, correction)
+        if not self._defer_aggregation:
+            self._apply(old_owner.parent, correction)
         node.allocated = 0 if node.hardlink_alias else (group.allocation or 0)
         node.missing_allocation = 0 if node.hardlink_alias else unknown
         node.measured_allocations = int(not node.hardlink_alias and not unknown)
@@ -193,7 +206,32 @@ class ScanTree:
         group.members.append(node_id)
 
     def finish_directory(self, node_id, failed):
+        if self._defer_aggregation:
+            node = self.nodes[node_id]
+            node.pending -= 1
+            node.incomplete += int(failed)
+            node.missing_allocation += int(failed)
+            return
         self._apply(node_id, Delta(pending=-1, incomplete=int(failed), missing_allocation=int(failed)))
+
+    def aggregate_prepared(self, cancelled):
+        """Finalize a private tree after hard-link ownership is settled."""
+        for node_id in range(len(self.nodes) - 1, 1, -1):
+            if cancelled.is_set():
+                return
+            node = self.nodes[node_id]
+            parent = self.nodes[node.parent]
+            parent.size += node.size
+            parent.allocated += node.allocated
+            parent.missing_size += node.missing_size
+            parent.missing_allocation += node.missing_allocation
+            parent.measured_allocations += node.measured_allocations
+            parent.files += node.files
+            parent.folders += node.folders + int(node.directory)
+            parent.pending += node.pending
+            parent.incomplete += node.incomplete
+        self._defer_aggregation = False
+        self.changed = {1}
 
     def take_changes(self):
         changed, self.changed = self.changed, set()
