@@ -90,6 +90,24 @@ class NtfsScannerTests(unittest.TestCase):
         ordinal, record = self.records[4]
         self.records[4] = ordinal, replace(record, **changes)
 
+    def test_wof_uses_visible_stream_metrics_instead_of_skipping_the_file(self):
+        self.replace_shared_file(attributes=REPARSE, reparse_tag=0x80000017, size=0, allocation=0)
+        self.metadata.ntfs_metrics.return_value = (6, 8192, _TIME, 0)
+        prepared = self.prepare()
+        node = next(node for node in prepared.model.nodes[1:] if node.name == "first.bin")
+        self.assertEqual((node.size, node.skip, node.link), (6, False, False))
+        self.assertEqual(prepared.model.nodes[1].allocated, 8192)
+        self.metadata.ntfs_metrics.assert_any_call(_HANDLE, _FILE_REF.packed())
+
+    def test_wof_keeps_unknown_metrics_when_safe_win32_query_fails(self):
+        self.replace_shared_file(attributes=REPARSE, reparse_tag=0x80000017, size=0, allocation=0)
+        self.metadata.ntfs_metrics.side_effect = OSError("metadata unavailable")
+        prepared = self.prepare()
+        observed = observe(prepared.model)
+        self.assertEqual(observed["first.bin"][1:3], (None, None))
+        self.assertTrue(observed["first.bin"][-1])
+        self.assertEqual(prepared.errors, 2)
+
     def test_scoped_tree_retains_hardlinks_and_omits_dos_alias_and_other_branches(self):
         prepared = self.prepare()
         model = prepared.model
@@ -147,7 +165,7 @@ class NtfsScannerTests(unittest.TestCase):
             directory, has_attribute_list=True, extension_references=(_DOCS_REF, extension),
         )
         self.records.append((102, FileRecord(
-            9, False, (), base_reference=_DOCS_REF, attributes_complete=False, reparse_point=True,
+            9, False, (), base_reference=_DOCS_REF, attributes_complete=False, reparse_tag=0xA0000003,
         )))
         prepared = self.prepare()
         observed = observe(prepared.model)

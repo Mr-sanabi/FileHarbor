@@ -260,7 +260,8 @@
     {:else if scan.scanner}
       <span class="status-source" title={scan.scanner_fallback ?? undefined}>
         Scanner: {scan.scanner}
-        {#if scan.scanner_fallback} · MFT fallback: {scan.scanner_fallback}{/if}
+        {#if scan.scanner_fallback}
+          · MFT fallback: {scan.scanner_fallback}{/if}
       </span>
     {/if}
   </footer>

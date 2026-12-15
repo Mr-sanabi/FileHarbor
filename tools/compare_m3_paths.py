@@ -73,12 +73,13 @@ def compare(raw, standard, include_paths=False):
             else:
                 counts["shared_files"] += 1
                 counts["shared_file_skip_mismatch"] += candidate.skip != observed.skip
-                counts["shared_size_mismatch"] += candidate.size != observed.size
-                if candidate.missing_allocation:
-                    counts["shared_mft_unknown_allocation"] += 1
-                elif observed.missing_allocation:
-                    counts["shared_standard_unknown_allocation"] += 1
-                else:
+                counts["shared_mft_unknown_size"] += bool(candidate.missing_size)
+                counts["shared_standard_unknown_size"] += bool(observed.missing_size)
+                if not (candidate.missing_size or observed.missing_size):
+                    counts["shared_size_mismatch"] += candidate.size != observed.size
+                counts["shared_mft_unknown_allocation"] += bool(candidate.missing_allocation)
+                counts["shared_standard_unknown_allocation"] += bool(observed.missing_allocation)
+                if not (candidate.missing_allocation or observed.missing_allocation):
                     counts["shared_allocation_mismatch"] += candidate.allocated != observed.allocated
         for name, child in standard_names.items():
             missing(standard.nodes[child], "standard", raw_node, name, standard)

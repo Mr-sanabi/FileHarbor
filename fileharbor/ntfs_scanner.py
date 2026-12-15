@@ -20,6 +20,7 @@ _RESERVED_RECORDS = 24
 # On disk 0x40000 is FILE_ATTRIBUTE_EA. The enumeration-only
 # FILE_ATTRIBUTE_RECALL_ON_OPEN reuses the value.
 _BLOCKED = (OFFLINE_OR_RECALL & ~0x40000) | REPARSE
+_REPARSE_TAG_WOF = 0x80000017
 _INVALID_COMPONENT = re.compile(r"[\\/:\x00]")
 
 
@@ -83,8 +84,9 @@ def _index_records(records, cancelled):
             raise NtfsProbeUnavailable("MFT extension has no matching base record")
         if base.extension_references is not None and all(ref.packed() != reference for ref in base.extension_references):
             raise NtfsProbeUnavailable("MFT extension is missing from the base attribute list")
-        if record.reparse_point and not base.reparse_point:
-            by_reference[base_ref] = replace(base, reparse_point=True)
+        if record.reparse_point:
+            tag = record.reparse_tag if not base.reparse_point or base.reparse_tag == record.reparse_tag else 0
+            by_reference[base_ref] = replace(base, reparse_tag=tag)
         if record.base_reference.record_number >= _RESERVED_RECORDS:
             _register_names(children, base_ref, record.names)
     for reference, targets in attribute_lists.items():
@@ -154,19 +156,29 @@ def _file_metrics(record, reference, metadata, volume_handle, cache):
 
 def _entry(name, reference, record, serial, metadata, volume_handle, metrics_cache):
     flags = record.attributes
-    link = record.reparse_point or bool((flags or 0) & REPARSE)
+    link = record.reparse_tag is not None or bool((flags or 0) & REPARSE)
     blocked = link or bool((flags or 0) & _BLOCKED)
     if record.directory:
         if flags is None and not blocked:
             return Entry(name, True, 0, None, record.modified, skip=True, error="Missing MFT directory attributes")
         return Entry(name, True, 0, None if blocked else 0, record.modified, skip=blocked, link=link)
-    if blocked:
+
+    wof_file = record.reparse_tag == _REPARSE_TAG_WOF and not ((flags or 0) & (_BLOCKED & ~REPARSE))
+    if blocked and not wof_file:
         return Entry(name, False, record.size, None, record.modified, skip=True, link=link)
 
     links = record.links
     if links > 1 and record.attributes_complete and links == len(record.names):
         links -= sum(item.namespace == 2 for item in record.names)
     identity = (serial, reference) if links > 1 else None
+    if wof_file:
+        # WOF virtualizes the unnamed stream. The on-disk stream is not the
+        # logical file exposed by Win32, even when its DATA attribute is complete.
+        try:
+            size, allocation, modified, _ = metadata.ntfs_metrics(volume_handle, reference)
+        except OSError as failure:
+            return Entry(name, False, None, None, record.modified, skip=True, link=True, error=str(failure))
+        return Entry(name, False, size, allocation, modified, identity)
     try:
         size, allocation, modified = _file_metrics(
             record, reference, metadata, volume_handle, metrics_cache if identity is not None else None,

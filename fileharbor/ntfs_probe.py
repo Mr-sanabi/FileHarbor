@@ -68,7 +68,11 @@ class FileRecord:
     extension_references: tuple[FileReference, ...] | None = None
     resident_data: bool = False
     data_flags: int = 0
-    reparse_point: bool = False
+    reparse_tag: int | None = None
+
+    @property
+    def reparse_point(self):
+        return self.reparse_tag is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,7 +156,7 @@ def decode_file_record(data: bytes, *, protected: bool, include_runs=False, stru
     extension_references = None
     resident_data = False
     data_flags = 0
-    reparse = False
+    reparse_tag = None
     offset = first_attribute
     while offset + 4 <= used:
         (attribute_type,) = struct.unpack_from("<I", data, offset)
@@ -160,10 +164,10 @@ def decode_file_record(data: bytes, *, protected: bool, include_runs=False, stru
             complete = base_reference is None and not has_attribute_list
             return FileRecord(
                 sequence, bool(flags & 2), tuple(names),
-                attributes | 0x400 if reparse and attributes is not None else attributes, modified,
+                attributes | 0x400 if reparse_tag is not None and attributes is not None else attributes, modified,
                 links, logical_bytes if complete else None, allocated_bytes if complete else None, runs,
                 base_reference, complete, has_attribute_list, extension_references,
-                resident_data and complete, data_flags if complete else 0, reparse,
+                resident_data and complete, data_flags if complete else 0, reparse_tag,
             )
         if offset + 16 > used:
             raise NtfsProbeUnavailable("Truncated attribute header")
@@ -183,7 +187,13 @@ def decode_file_record(data: bytes, *, protected: bool, include_runs=False, stru
                     data[start:start + value_length],
                 )
         elif attribute_type == 0xC0:
-            reparse = True
+            if form == 0:
+                start, _ = _resident_bounds(data, offset, length, 8, "REPARSE_POINT")
+                tag = struct.unpack_from("<I", data, start)[0]
+            else:
+                # The tag lives outside this FILE record. Keep the reparse guard.
+                tag = 0
+            reparse_tag = tag if reparse_tag is None or reparse_tag == tag else 0
         elif attribute_type == 0x10:
             if form or attribute_name_length or attributes is not None:
                 raise NtfsProbeUnavailable("Unexpected STANDARD_INFORMATION attribute")
