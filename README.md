@@ -43,6 +43,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start-demo.ps1
 
 The dependencies and frontend build are already prepared in the current development checkout. A fresh clone needs the setup commands above. Python dependency versions are listed in `requirements.txt`; the frontend has a committed npm lockfile. TypeScript 6.0.3 is pinned for compatibility with the current Svelte checker.
 
+### Run the Win32 prototype
+
+The standalone prototype uses Python 3.11+ and the Windows desktop APIs through `ctypes`. It runs without a frontend build, WebView2, or Python packages from `requirements.txt`.
+
+```powershell
+python -m fileharbor.native
+python -m fileharbor.native --scan-root 'D:\path\to\folder'
+```
+
+Choose a folder or drive and wait for the Standard scan. Open branches using their arrows, double-click, or the Left and Right keys. The tree shows logical sizes and each item's share of its immediate parent. A dash marks an unavailable percentage, and `≥` marks a partial size.
+
+The prototype starts with the dark theme. Use **Light theme** or **Dark theme** in the toolbar to switch while keeping the current tree. The folder picker and Shell menu use the Windows appearance.
+
+Right-click a row or press Shift+F10 to open the classic Windows Shell menu. Start the prototype as a regular user to use this menu. File operations chosen in the menu act on the original items.
+
 ### Run the terminal workspace
 
 Open Windows Terminal and run this from the project directory with Python 3.11 or newer:
