@@ -6,7 +6,7 @@ Working codename for a Windows application that helps find and review unwanted f
 
 The Windows desktop GUI opens a file-system tree in pywebview. **Select Directory** starts a metadata scan of a folder or drive. **Refresh** starts a new scan of the same path. The current tree lives in memory and closes with the app. A separate terminal demo uses the earlier flat SQLite catalog.
 
-The desktop scan is read-only. Logical size counts each observed path. Allocated size counts the physical allocation of a hard-linked file once per scan and may be partial when Windows cannot supply metadata. It describes measured allocation only. See the [roadmap](ROADMAP.md) and [research integration report](RESEARCH_INTEGRATION.md).
+The desktop scan is read-only. Logical size counts each observed path. Allocated size counts the physical allocation of a hard-linked file once per scan and may be partial when Windows cannot supply metadata. It describes measured allocation only. See the [roadmap](docs/planning/ROADMAP.md) and [research integration report](docs/architecture/RESEARCH_INTEGRATION.md).
 
 ## Project layout
 
@@ -16,7 +16,7 @@ The desktop scan is read-only. Logical size counts each observed path. Allocated
 | `frontend/` | Svelte interface and the bridge it uses to call Python. |
 | `tests/` | Python unit tests and local test fixtures. |
 | `tools/` | Desktop smoke check, catalog benchmark, and GitHub setup script. |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [known issues](docs/KNOWN_ISSUES.md), and [performance notes](docs/PERFORMANCE.md). |
+| `docs/` | [Documentation index](docs/README.md) with the roadmap, architecture, benchmarks, research, and archive. |
 
 `data/` holds the local catalog and quarantine database. It is generated at runtime and ignored by Git.
 
@@ -75,6 +75,8 @@ This disables WebView2 GPU acceleration for that launch only, preserving existin
 2. Expand directories and sort their contents by clicking a column header. The status bar reports progress and problems encountered during the scan.
 3. Click **Stop** to interrupt a scan. **Refresh** starts a fresh scan of the selected path.
 4. A dash indicates missing or inapplicable data. Partial sizes include only measured contributions. Linked, redirected and remote-on-demand entries may be listed without traversal or allocation details.
+5. After the scan completes, use **Find duplicates** to search the entire scan or the selected folder and its subfolders. Expand a group to review its paths. **Allocated** shows occupied disk space and counts a hard-linked file once.
+6. Right-click a file or folder to open its Windows Shell menu. **Show in Explorer** is the first action for files and selects the file in its parent folder. Elevated windows show the menu through a helper with ordinary Windows permissions. Use **Refresh** after changing files through the menu.
 
 For development, `start-demo.ps1 -ScanRoot '<fixture-folder>'` starts with a specified scope. Use a generated fixture for controlled testing. The Vite development server also provides a sample tree for frontend work.
 
@@ -90,7 +92,7 @@ Set-Location ..
 .\.venv\Scripts\python.exe tools\smoke_tree_desktop.py
 ```
 
-The smoke check opens WebView2 with generated local fixtures. It records interactive results and a screenshot under `.cache/`. Scanner-only measurements are documented in [BENCHMARKS.md](BENCHMARKS.md). The earlier [catalog measurements](docs/PERFORMANCE.md) cover the legacy backend.
+The smoke check opens WebView2 with generated local fixtures. It records interactive results and a screenshot under `.cache/`. Scanner-only measurements are documented in [BENCHMARKS.md](docs/performance/BENCHMARKS.md). The earlier [catalog measurements](docs/performance/PERFORMANCE.md) cover the legacy backend.
 
 ## Planned behavior
 
@@ -107,7 +109,7 @@ Crash recovery is a requirement whose implementation is still being designed.
 
 The selected stack is Python + pywebview for the desktop host and application logic, Svelte + TypeScript for the frontend, and Tailwind CSS for styling. shadcn-svelte may be added when needed. Frontend and Python logic will remain separate, with shell-specific communication isolated for future host changes.
 
-See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the selected responsibilities, visual direction, current implementation status, and open design work.
+See [ARCHITECTURE.md](docs/architecture/ARCHITECTURE.md) for the selected responsibilities, visual direction, current implementation status, and open design work.
 
 ## Storage layer
 

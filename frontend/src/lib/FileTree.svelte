@@ -10,12 +10,14 @@
     readChildren,
     updates,
     onselection,
+    oncontext,
     onerror,
   }: {
     root: TreeEntry | null;
     readChildren: ReadChildren;
     updates: TreeChanges | null;
-    onselection: (name: string) => void;
+    onselection: (entry: TreeEntry) => void;
+    oncontext?: (event: MouseEvent | KeyboardEvent, entry: TreeEntry) => void;
     onerror: (message: string) => void;
   } = $props();
 
@@ -229,7 +231,7 @@
   async function select(row: TreeRow) {
     focusRequest += 1;
     selected = row.node.id;
-    onselection(row.node.name);
+    onselection(row.node);
     await tick();
     document.getElementById(`tree-row-${row.node.id}`)?.focus({ preventScroll: true });
   }
@@ -434,7 +436,12 @@
             aria-selected={selected === row.node.id}
             tabindex={focusedId === row.node.id ? 0 : -1}
             onclick={() => select(row)}
-            onkeydown={(event) => rowKey(event, row, row.index)}
+            oncontextmenu={(event) => oncontext?.(event, row.node)}
+            onkeydown={(event) => {
+              if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                oncontext?.(event, row.node);
+              } else rowKey(event, row, row.index);
+            }}
           >
             <td class="tree-name">
               {#if root?.size && row.node.size !== null}

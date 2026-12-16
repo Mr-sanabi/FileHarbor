@@ -41,6 +41,58 @@ class TreeSessionTests(unittest.TestCase):
             sleep(0.01)
         self.fail(f"Timed out: {self.session.status()}")
 
+    def test_on_demand_filter_scopes_matches_to_completed_tree(self):
+        with TemporaryDirectory(prefix=".demo-test-", dir=ROOT) as folder:
+            root = Path(folder)
+            downloads = root / "Downloads"
+            nested = downloads / "Old" / "2026"
+            nested.mkdir(parents=True)
+            for path in (root / "outside.pdf", downloads / "same.PDF", downloads / "another.pdf",
+                         downloads / "cover.JPG", downloads / "archive.tar.gz", nested / "same.PDF",
+                         nested / "backup.tar.gz", nested / "photo.JPG", nested / "photo.pdf.txt"):
+                path.touch()
+
+            self.session = TreeScanSession()
+            generation = self.session.start(folder)["generation"]
+            self.wait("completed")
+            selection = next(row for row in self.session.children(generation, 1)["items"]
+                             if row["name"] == "Downloads")
+            folder_id = selection["id"]
+
+            # Search the completed metadata even after the underlying directory changes.
+            (downloads / "new.pdf").touch()
+            query = self.session.filter_start(generation, folder_id, "extension", " .PdF ")
+            pages = [self.session.filter_read(generation, query, 1) for _ in range(3)]
+            self.assertEqual([len(page["items"]) for page in pages], [1, 1, 0])
+            self.assertTrue(pages[-1]["done"])
+            paths = set()
+            for page in pages[:2]:
+                [item] = page["items"]
+                self.assertEqual(self.session.explorer_target(generation, item["id"]), (item["path"], False))
+                paths.add(Path(item["path"]))
+            self.assertEqual(paths, {downloads / "same.PDF", downloads / "another.pdf"})
+            self.assertEqual(self.session.explorer_target(generation, folder_id), (str(downloads), True))
+
+            root_pdfs = self.session.filter_start(generation, 1, "extension", "pdf")
+            self.assertEqual([item["name"] for item in self.session.filter_read(generation, root_pdfs, 128)["items"]],
+                             ["outside.pdf"])
+            images = self.session.filter_start(generation, folder_id, "images", "")
+            self.assertEqual([item["name"] for item in self.session.filter_read(generation, images, 128)["items"]],
+                             ["cover.JPG"])
+            with self.assertRaises(ValueError):
+                self.session.filter_read(generation, query, 128)
+            archive = self.session.filter_start(generation, folder_id, "extension", "tar.gz")
+            self.assertEqual([item["name"] for item in self.session.filter_read(generation, archive, 128)["items"]],
+                             ["archive.tar.gz"])
+            with self.assertRaises(ValueError):
+                self.session.filter_start(generation, folder_id, "extension", "../pdf")
+            self.session.start(folder)
+            with self.assertRaises(ValueError):
+                self.session.filter_read(generation, archive, 128)
+            with self.assertRaises(ValueError):
+                self.session.explorer_target(generation, folder_id)
+            self.wait("completed")
+
     def test_windows_tree_with_many_entries_unicode_and_long_path(self):
         fixture_path = extended_path(str(ROOT)) if os.name == "nt" else ROOT
         with TemporaryDirectory(prefix=".demo-test-", dir=fixture_path) as folder:

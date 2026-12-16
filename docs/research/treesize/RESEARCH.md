@@ -126,7 +126,7 @@ SHA-256 TreeSizeFree.exe: **53b6c2ef187438881896ecd48f9c5142f8719a5c8f4e563acd00
 
 ## Состояние передачи
 
-Три направления этапа 2 исследованы в заданном статическом объёме. Конкретный остаток и воспроизводимый маршрут для новой сессии вынесены в [HANDOFF.md](HANDOFF.md). Точечные прогоны завершились; собственные временные проекты удалены. Новых действий над бинарником после запроса на передачу не выполнялось.
+Три направления этапа 2 исследованы в заданном статическом объёме. Конкретный остаток и воспроизводимый маршрут для новой сессии вынесены в [HANDOFF.md](../../archive/HANDOFF.md). Точечные прогоны завершились; собственные временные проекты удалены. Новых действий над бинарником после запроса на передачу не выполнялось.
 
 
 ## Этап 3. Цепочка отмены сканирования
@@ -138,9 +138,9 @@ SHA-256 TreeSizeFree.exe: **53b6c2ef187438881896ecd48f9c5142f8719a5c8f4e563acd00
 | Песочница Codex | Штатный PowerShell не запустился с ошибкой `runner pipe-in` после 15 с. Та же команда чтения `HANDOFF.md` успешно отработала по узкому разрешению. Настройки безопасности Codex не менялись. |
 | Подключённый REA 7.1.0 | В коротком тесте на `HANDOFF.md` у дочерней JVM Ghidra 12.2 наблюдался `-Xmx2G`. Профиль `ghidra-default`, отключение AddressTableAnalyzer в нём не подтверждено. REA сообщил стартовый предел Ghidra 330 000 мс. |
 | Тайм-аут MCP | В регистрации REA записан `tool_timeout_sec = 1800` секунд. Значение для живого подключения REA не наблюдает. |
-| Постоянный проект Ghidra | [Маркер](ghidra-cancellation/TreeSizeCancellation.gpr) и одноимённый каталог `.rep` созданы в рабочей папке. Импорт сверил SHA-256 исходного EXE. Повторный запуск с `-process TreeSizeFree.exe -noanalysis` открыл и сохранил тот же Program. JVM сообщила 3 221 225 472 байта максимального heap, а `Create Address Tables` осталось `false` после открытия. |
+| Постоянный проект Ghidra | [Маркер](../../../ghidra-cancellation/TreeSizeCancellation.gpr) и одноимённый каталог `.rep` созданы в рабочей папке. Импорт сверил SHA-256 исходного EXE. Повторный запуск с `-process TreeSizeFree.exe -noanalysis` открыл и сохранил тот же Program. JVM сообщила 3 221 225 472 байта максимального heap, а `Create Address Tables` осталось `false` после открытия. |
 | Повторное использование через REA | Windows P0 требует свежего импорта. `REA_GHIDRA_PROJECT_PATH` поддерживает существующий проект на POSIX, а `REA_GHIDRA_CHECKPOINT_DIR` поддерживает автоматические контрольные точки на Linux/macOS. Для Windows сохранённый проект открыт напрямую через Ghidra. [Руководство REA](https://github.com/morluto/rea/blob/main/docs/getting-started/installation.md#reuse-an-existing-ghidra-project). |
-| Доказательства | [Пакет текущего сеанса REA](treesize-evidence.json), [первый журнал Ghidra](ghidra-cancellation/initial.log), [повторное открытие и MFT](ghidra-cancellation/followup.log), [слоты и очистка](ghidra-cancellation/slots.log). Пакет сохраняет доступные записи REA, а адресные результаты отдельных запусков Ghidra лежат в журналах. |
+| Доказательства | [Пакет текущего сеанса REA](../../../treesize-evidence.json), [первый журнал Ghidra](../../../ghidra-cancellation/initial.log), [повторное открытие и MFT](../../../ghidra-cancellation/followup.log), [слоты и очистка](../../../ghidra-cancellation/slots.log). Пакет сохраняет доступные записи REA, а адресные результаты отдельных запусков Ghidra лежат в журналах. |
 
 ### Подтверждённые переходы
 
@@ -167,7 +167,7 @@ SHA-256 TreeSizeFree.exe: **53b6c2ef187438881896ecd48f9c5142f8719a5c8f4e563acd00
 
 Статический результат устанавливает путь до постановки отложенного запроса, интерфейса остановки, очистки ожидающих MFT-заданий, кооперативного завершения исполняемой работы и освобождения читателя. Для обычного `TScanJob` подтверждены проверки состояния и флага папки, а также пропуск уже отменённого задания в worker. В первоначальном проходе оставались конкретная реализация слота +0x18 у поля `TCustomRoot+0xd8`, происхождение внутреннего флага или объекта токена за интерфейсными слотами и политика удаления ещё не извлечённых заданий обычного сканирования. Результаты разрешения слота и очереди обычного сканирования приведены ниже. Фактические задержки и порядок завершения I/O требуют отдельного наблюдения.
 
-[Отложенный вызов](ghidra-cancellation/implementations.log) · [Реализации корня](ghidra-cancellation/root-stop.log) · [Токен MFT и обычное задание](ghidra-cancellation/pool.log) · [Остановка пула и ожидание](ghidra-cancellation/completion.log) · [Очистка очереди](ghidra-cancellation/pending.log).
+[Отложенный вызов](../../../ghidra-cancellation/implementations.log) · [Реализации корня](../../../ghidra-cancellation/root-stop.log) · [Токен MFT и обычное задание](../../../ghidra-cancellation/pool.log) · [Остановка пула и ожидание](../../../ghidra-cancellation/completion.log) · [Очистка очереди](../../../ghidra-cancellation/pending.log).
 
 Проверенный экспорт содержит 43 записи REA, размер 1 386 878 байт, SHA-256 `95cad3611a4d8d7713ebd52b71fbb5599b7a7d649a1bbb6a25ff7f5f7b191562`.
 
@@ -184,7 +184,7 @@ RTTI полей по 0x2b97713 называет `TCustomRoot+0xd8` полем `f
 
 У `TBaseRoot+0x20` RTTI подтверждает имя `fCancellationToken`. Найденная реализация `ICancellationToken` с таблицей 0xa7b8b0 читает флаг +0x18 через 0xa7ce30. Прикладная цепочка остановки обычного движка и судьба ожидающих задач подтверждены. Фактическое время выхода активного задания и распространение каждого обновления токена зависят от исполнения и не измерялись.
 
-[RTTI полей](ghidra-cancellation/ordinary-stop.log) · [Интерфейс и виртуальный слот движка](ghidra-cancellation/engine-final.log) · [Очистка очереди](ghidra-cancellation/pending.log).
+[RTTI полей](../../../ghidra-cancellation/ordinary-stop.log) · [Интерфейс и виртуальный слот движка](../../../ghidra-cancellation/engine-final.log) · [Очистка очереди](../../../ghidra-cancellation/pending.log).
 
 
 ## Этап 4. Параметры пула и распределение обычных заданий
@@ -195,7 +195,7 @@ RTTI полей по 0x2b97713 называет `TCustomRoot+0xd8` полем `f
 - Для дочерней папки 0x2b95690 допускает синхронный обход в текущем потоке, когда соответствующий флаг разрешает проверку перегрузки, а очередь уже длиннее максимума потоков. После этого достаточно одного из трёх условий: CPU достиг порога, очередь превысила `20 × текущее число потоков` или проверка состояния прервала ветку постановки. В синхронной ветке вызывается 0x2b95920; постановка нового `TScanJob` идёт через 0x906950. Порог `20 ×` применяется после проверки очереди относительно максимума, поэтому сам по себе не задаёт глобальный предел очереди.
 - Дополнение к отмене. У найденной реализации `ICancellationToken` слот запроса переводит управление в VMT +0 → 0xa7cd80. Он пишет 1 в тот же байт +0x18, который читает 0xa7ce30.
 
-Смысл масок, которыми 0x25d4520 исключает элементы из `N`, и конкретные значения пользовательских настроек при запуске остаются открытыми. [Вызов конструктора и RTTI](ghidra-cancellation/thread-policy.log) · [Источники параметров](ghidra-cancellation/thread-limits.log) · [Условия роста пула](ghidra-cancellation/thread-inputs.log).
+Смысл масок, которыми 0x25d4520 исключает элементы из `N`, и конкретные значения пользовательских настроек при запуске остаются открытыми. [Вызов конструктора и RTTI](../../../ghidra-cancellation/thread-policy.log) · [Источники параметров](../../../ghidra-cancellation/thread-limits.log) · [Условия роста пула](../../../ghidra-cancellation/thread-inputs.log).
 
 
 ## Этап 5. Агрегация размеров и уведомления о завершении папок
@@ -205,7 +205,7 @@ RTTI полей по 0x2b97713 называет `TCustomRoot+0xd8` полем `f
 - `TCustomRoot.Create` по 0x2b9b101 создаёт `TUpdateAggregator` в поле `fFinishedSubfolderUpdateAggregator` (+0xe8), передавая 500 в `pUpdateInterval` и 1 в `pOneExecutionAtATime`. Метод `Execute` 0x12f6230 атомарно увеличивает счётчик запросов. При переходе от нуля он выбирает ветку постановки. Для режима `OneExecutionAtATime` первая постановка получает задержку 0, а ветка с прямым использованием интервала +0x38 относится к другому режиму.
 - Слот замыкания по 0x2b9ac58 ведёт в 0x2b9aee0 → 0x2ba5cb0. Callback под синхронизацией перечисляет текущие элементы и обновляет `fLastFinishedFolders` (+0xe0) как максимум прежнего и нового счётчика. Он не выполняет арифметику `fSize/fAllocated`. Параметр 500 тем самым относится к агрегатору событий о готовности папок. Фактическая частота перерисовки дерева и конфигурация hard links/ADS в установленной Free статически не установлены.
 
-[Пути суммирования](ghidra-cancellation/aggregate-publish.log) · [Максимумы и RTTI агрегатора](ghidra-cancellation/aggregate-callback.log) · [Постановка и callback](ghidra-cancellation/aggregate-delivery.log).
+[Пути суммирования](../../../ghidra-cancellation/aggregate-publish.log) · [Максимумы и RTTI агрегатора](../../../ghidra-cancellation/aggregate-callback.log) · [Постановка и callback](../../../ghidra-cancellation/aggregate-delivery.log).
 
 
 ## Этап 6. Ёмкость и время жизни структур MFT
@@ -219,4 +219,4 @@ RTTI полей по 0x2b97713 называет `TCustomRoot+0xd8` полем `f
 
 Статический анализ выявил переходный расход памяти при перехешировании. Фактический RSS, поведение при исчерпании памяти после допуска MFT и выгрузка самих индексов на диск остаются открытыми. Сверены сохранённые записи REA о границах конструкторов, worker и `ProcessFile`. Их адреса переведены из RVA в VA по базе 0x400000.
 
-[Экспорт REA](treesize-evidence.json) · [Ёмкость и стартовые оценки](ghidra-cancellation/memory-reset.log) · [Кэш оценок](ghidra-cancellation/memory-estimates.log) · [Размеры и перенос слотов](ghidra-cancellation/memory-capacity.log) · [Удаление метаданных](ghidra-cancellation/memory-storage.log).
+[Экспорт REA](../../../treesize-evidence.json) · [Ёмкость и стартовые оценки](../../../ghidra-cancellation/memory-reset.log) · [Кэш оценок](../../../ghidra-cancellation/memory-estimates.log) · [Размеры и перенос слотов](../../../ghidra-cancellation/memory-capacity.log) · [Удаление метаданных](../../../ghidra-cancellation/memory-storage.log).

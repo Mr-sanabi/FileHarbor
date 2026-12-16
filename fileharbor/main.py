@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from .application import Application
 from .folder_groups import user_collection_roots
 from .scanner import default_exclusions, local_roots
+from .shell_menu import native_context_available
 from .tree_web_api import TreeWebApi
 
 
@@ -120,6 +121,8 @@ def run_window(webview, entrypoint, args, database):
         )
         tree = TreeScanSession()
 
+    tree_api = None
+
     def close():
         return tree.close() and (application is None or application.close())
 
@@ -131,10 +134,15 @@ def run_window(webview, entrypoint, args, database):
         )
         window.events.closing += close
         expose_window_controls(window)
-        TreeWebApi(
+        native_context = not args.experimental_mft and native_context_available()
+        tree_api = TreeWebApi(
             tree, window, webview.FileDialog.FOLDER,
             initial_path=args.scan_root[0] if args.scan_root else None,
-        ).expose()
+            native_context=native_context,
+            ordinary_helper=os.name == "nt" and not native_context,
+        )
+        tree_api.expose()
+        window.events.closed += tree_api.close
         # Elevated and regular windows can run together, as can different
         # browser flags. Each mode needs its own active WebView2 profile.
         profile = "webview-mft" if args.experimental_mft else "webview"
@@ -143,11 +151,15 @@ def run_window(webview, entrypoint, args, database):
         webview.start(gui="edgechromium", http_server=True, debug=args.debug,
                       private_mode=True, storage_path=str(ROOT / ".cache" / profile))
     except BaseException:
+        if tree_api is not None:
+            tree_api.close()
         tree.close()
         if application is not None:
             application.abort()
         raise
     else:
+        if tree_api is not None:
+            tree_api.close()
         close()
 
 

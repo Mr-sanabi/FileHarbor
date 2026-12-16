@@ -20,13 +20,15 @@ body {
 }
 
 button,
-select {
+select,
+input {
   font: inherit;
   color: inherit;
 }
 
 button:focus-visible,
-select:focus-visible {
+select:focus-visible,
+input:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
@@ -69,6 +71,124 @@ select:focus-visible {
   height: 100%;
   min-width: 0;
   min-height: 0;
+}
+
+.tree-pane.with-filter {
+  display: grid;
+  grid-template-rows: minmax(0, 3fr) minmax(140px, 2fr);
+}
+
+.filter-panel {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-width: 0;
+  border-top: 1px solid var(--border);
+}
+
+.filter-controls,
+.filter-fields,
+.filter-footer {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.filter-controls,
+.filter-footer {
+  padding: 5px 10px;
+  background: var(--surface);
+}
+
+.filter-controls strong {
+  overflow: hidden;
+  margin-right: 8px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.filter-fields input[type='text'] {
+  width: 110px;
+}
+.filter-footer {
+  min-height: 34px;
+  justify-content: space-between;
+}
+.filter-scroll {
+  overflow: auto;
+}
+.filter-table {
+  width: 100%;
+}
+.filter-table th:first-child {
+  width: 32%;
+}
+.filter-table th,
+.filter-table td {
+  padding: 4px 10px;
+  text-align: left;
+}
+.filter-table td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.filter-table tr:hover td {
+  background: #e9f1f5;
+}
+
+.filter-file {
+  padding: 0;
+  max-width: 100%;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.duplicate-panel .filter-controls {
+  flex-wrap: wrap;
+}
+
+.duplicate-table .filter-file {
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.duplicate-paths {
+  margin: 0;
+  padding: 0 0 0 12px;
+  list-style: none;
+}
+
+.duplicate-paths li {
+  padding: 3px 0;
+}
+
+.explorer-menu {
+  position: fixed;
+  inset: auto;
+  width: 210px;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fafbfc;
+  box-shadow: 0 8px 24px #23323b26;
+}
+
+.explorer-menu button {
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  text-align: left;
+}
+
+.explorer-menu button:hover,
+.explorer-menu button:focus-visible {
+  background: #e4edf1;
 }
 
 .tree-scroll {
@@ -281,6 +401,10 @@ select:focus-visible {
 }
 .status-bar > span + span {
   border-left: 1px solid var(--border);
+}
+
+.scan-elapsed {
+  font-variant-numeric: tabular-nums;
 }
 
 .status-bar [role='status'],

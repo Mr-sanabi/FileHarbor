@@ -6,7 +6,10 @@ from dataclasses import dataclass, field
 import os
 from queue import Queue
 from threading import Event, RLock, Thread, current_thread
+from time import monotonic
 
+from .duplicates import FILE_PAGE_SIZE, GROUP_PAGE_SIZE, DuplicateGroup, SearchCancelled, find_duplicates
+from .file_filter import FILTER_PAGE_SIZE, FileFilter
 from .ntfs_probe import NtfsProbeUnavailable
 from .tree_model import ERROR_HISTORY, SORT_FIELDS, PreparedScan, ScanTree
 from .tree_scan import StandardScanner
@@ -15,6 +18,16 @@ from .tree_scan import StandardScanner
 PAGE_LIMIT = 256
 CHANGE_HISTORY = 128
 CHANGE_LIMIT = 1024
+
+
+@dataclass(slots=True)
+class DuplicateSearch:
+    id: int
+    cancelled: Event = field(default_factory=Event)
+    phase: str = "searching"
+    groups: list[DuplicateGroup] = field(default_factory=list)
+    skipped: int = 0
+    error: str | None = None
 
 
 @dataclass(slots=True)
@@ -32,6 +45,9 @@ class ScanRun:
     error: str | None = None
     warnings: deque = field(default_factory=lambda: deque(maxlen=ERROR_HISTORY))
     changed: deque = field(default_factory=lambda: deque(maxlen=CHANGE_HISTORY))
+    filter_id: int = 0
+    file_filter: FileFilter | None = None
+    duplicates: DuplicateSearch | None = None
 
 
 class TreeScanSession:
@@ -49,6 +65,7 @@ class TreeScanSession:
         self._run = ScanRun(0, "", phase="idle")
         self._request = None
         self._coordinator = None
+        self._duplicate_worker = None
         self._closed = False
 
     def start(self, path):
@@ -59,6 +76,8 @@ class TreeScanSession:
             if self._closed:
                 raise RuntimeError("The scanner is closed")
             self._run.cancelled.set()
+            if self._run.duplicates is not None:
+                self._run.duplicates.cancelled.set()
             self._run = ScanRun(self._run.generation + 1, path)
             self._request = self._run
             if self._coordinator is None:
@@ -106,6 +125,115 @@ class TreeScanSession:
             run = self._active(generation)
             return run.model.dto(node_id) if run.model is not None else None
 
+    def filter_start(self, generation, folder_id, kind, extension):
+        with self._lock:
+            run = self._active(generation)
+            if run.phase != "completed" or run.model is None:
+                raise ValueError("Complete the scan before filtering files")
+            run.file_filter = FileFilter(run.model, folder_id, kind, extension)
+            run.filter_id += 1
+            return run.filter_id
+
+    def filter_read(self, generation, filter_id, limit):
+        if type(limit) is not int or not 1 <= limit <= FILTER_PAGE_SIZE:
+            raise ValueError(f"File filter limit must be 1–{FILTER_PAGE_SIZE}")
+        with self._lock:
+            run = self._active(generation)
+            if type(filter_id) is not int or filter_id != run.filter_id or run.file_filter is None:
+                raise ValueError("This file filter is no longer active")
+            return run.file_filter.read(limit)
+
+    def duplicates_start(self, generation, folder_id):
+        with self._lock:
+            run = self._active(generation)
+            if self._closed or run.phase != "completed" or run.model is None:
+                raise ValueError("Complete the scan before searching for duplicates")
+            folder = run.model.get(folder_id)
+            if not folder.directory or folder.skip:
+                raise ValueError("Choose a scanned folder")
+            if self._duplicate_worker is not None:
+                raise ValueError("Wait for the previous duplicate search to finish")
+            job = DuplicateSearch(1 if run.duplicates is None else run.duplicates.id + 1)
+            self._duplicate_worker = Thread(
+                target=self._find_duplicates, args=(run.model, folder_id, job),
+                name="fileharbor-duplicates", daemon=True,
+            )
+            try:
+                self._duplicate_worker.start()
+            except RuntimeError:
+                self._duplicate_worker = None
+                raise
+            run.duplicates = job
+            return job.id
+
+    def _find_duplicates(self, tree, folder_id, job):
+        groups, skipped, error = [], 0, None
+        try:
+            groups, skipped = find_duplicates(tree, folder_id, job.cancelled)
+        except SearchCancelled:
+            pass
+        except Exception as failure:
+            error = str(failure) or type(failure).__name__
+        finally:
+            with self._lock:
+                if job.cancelled.is_set():
+                    job.phase = "cancelled"
+                elif error is not None:
+                    job.phase = "failed"
+                    job.error = error
+                else:
+                    job.phase = "completed"
+                    job.groups, job.skipped = groups, skipped
+                self._duplicate_worker = None
+
+    def _duplicate_job(self, generation, search_id):
+        run = self._active(generation)
+        job = run.duplicates
+        if job is None or type(search_id) is not int or search_id != job.id:
+            raise ValueError("This duplicate search is no longer active")
+        return run, job
+
+    def duplicates_cancel(self, generation, search_id):
+        with self._lock:
+            _, job = self._duplicate_job(generation, search_id)
+            if job.phase == "searching":
+                job.cancelled.set()
+
+    def duplicates_read(self, generation, search_id, offset):
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Group page offset must be nonnegative")
+        with self._lock:
+            _, job = self._duplicate_job(generation, search_id)
+            return {
+                "phase": job.phase, "skipped": job.skipped, "error": job.error, "total": len(job.groups),
+                "groups": [
+                    {"id": index, "size": group.size, "allocated": group.allocated,
+                     "allocated_partial": group.allocated_partial, "copies": group.copies,
+                     "paths": len(group.files)}
+                    for index, group in enumerate(job.groups[offset:offset + GROUP_PAGE_SIZE], offset)
+                ],
+            }
+
+    def duplicates_files(self, generation, search_id, group_id, offset):
+        if type(group_id) is not int or type(offset) is not int or offset < 0:
+            raise ValueError("Invalid duplicate file page")
+        with self._lock:
+            run, job = self._duplicate_job(generation, search_id)
+            if not 0 <= group_id < len(job.groups):
+                raise ValueError("Unknown duplicate group")
+            files = job.groups[group_id].files
+            return [
+                {"id": node_id, "name": run.model.nodes[node_id].name, "path": run.model.path(node_id)}
+                for node_id in files[offset:offset + FILE_PAGE_SIZE]
+            ]
+
+    def explorer_target(self, generation, node_id):
+        with self._lock:
+            run = self._active(generation)
+            if run.model is None:
+                raise ValueError("There is no active scan tree")
+            return run.model.path(node_id), run.model.get(node_id).directory
+
     def children(self, generation, parent_id, offset=0, limit=PAGE_LIMIT, sort="name", descending=False):
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= PAGE_LIMIT:
             raise ValueError(f"Child page offset must be nonnegative and limit must be 1–{PAGE_LIMIT}")
@@ -145,15 +273,18 @@ class TreeScanSession:
         with self._lock:
             self._closed = True
             self._run.cancelled.set()
+            if self._run.duplicates is not None:
+                self._run.duplicates.cancelled.set()
             if self._request is not None:
                 self._run.phase = "cancelled"
                 self._publish(self._run)
             self._request = None
-            coordinator = self._coordinator
-        if coordinator is None or coordinator is current_thread():
-            return True
-        coordinator.join(timeout=10)
-        return not coordinator.is_alive()
+            workers = [worker for worker in (self._coordinator, self._duplicate_worker)
+                       if worker is not None and worker is not current_thread()]
+        deadline = monotonic() + 10
+        for worker in workers:
+            worker.join(timeout=max(0, deadline - monotonic()))
+        return not any(worker.is_alive() for worker in workers)
 
     def _serve(self):
         while True:

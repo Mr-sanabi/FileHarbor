@@ -2,6 +2,7 @@
 
 import ctypes
 from ctypes import wintypes
+from contextlib import contextmanager
 import os
 
 
@@ -12,7 +13,9 @@ SPARSE = 0x200
 COMPRESSED_OR_SPARSE = COMPRESSED | SPARSE
 OFFLINE_OR_RECALL = 0x1000 | 0x40000 | 0x400000
 FILE_READ_ATTRIBUTES = 0x80
-SHARE_ALL = 1 | 2 | 4
+GENERIC_READ = 0x80000000
+SHARE_READ = 1
+SHARE_ALL = SHARE_READ | 2 | 4
 OPEN_EXISTING = 3
 OPEN_NO_RECALL = 0x00100000
 OPEN_REPARSE_POINT = 0x00200000
@@ -148,6 +151,7 @@ class WindowsMetadata:
         self._get_info = bind(
             "GetFileInformationByHandleEx", boolean, handle, ctypes.c_int, pointer, dword
         )
+        self._get_final_path = bind("GetFinalPathNameByHandleW", dword, handle, wintypes.LPWSTR, dword, dword)
         self._close = bind("CloseHandle", boolean, handle)
 
     def attributes(self, path):
@@ -220,6 +224,55 @@ class WindowsMetadata:
     def _identity(self, handle):
         identifier = self._info(handle, 18, FileIdInfo())
         return identifier.volume, bytes(identifier.file_id)
+
+    @contextmanager
+    def open_content(self, path, expected_size, expected_modified):
+        """Open an unchanged local file without following its final reparse point."""
+        import msvcrt
+
+        expected_path = extended_path(path)
+        handle = self._open(
+            expected_path, GENERIC_READ, SHARE_READ, None, OPEN_EXISTING,
+            OPEN_REPARSE_POINT | OPEN_NO_RECALL, None,
+        )
+        if handle == INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            basic = self._info(handle, 0, BasicInfo())
+            standard = self._info(handle, 1, StandardInfo())
+            if (basic.attributes & (DIRECTORY | REPARSE | OFFLINE_OR_RECALL)
+                    or standard.delete_pending or standard.logical != expected_size
+                    or (expected_modified is not None and _filetime_ms(basic.modified) != expected_modified)):
+                raise OSError("File changed since the scan or is unavailable")
+            # Also reject an ancestor that was replaced with a junction since the scan.
+            final_path = ctypes.create_unicode_buffer(max(260, len(expected_path) + 1))
+            length = self._get_final_path(handle, final_path, len(final_path), 0)
+            if length >= len(final_path):
+                final_path = ctypes.create_unicode_buffer(length)
+                length = self._get_final_path(handle, final_path, len(final_path), 0)
+            if (not 0 < length < len(final_path)
+                    or os.path.normcase(final_path.value) != os.path.normcase(expected_path)):
+                raise OSError("File location changed since the scan")
+            identity = self._identity(handle) if standard.links > 1 else None
+            try:
+                allocated = self._allocation(handle, basic.attributes, standard)
+            except OSError:
+                allocated = None
+            descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+            handle = None  # The descriptor now owns the Windows handle.
+            try:
+                stream = os.fdopen(descriptor, "rb")
+            except BaseException:
+                os.close(descriptor)
+                raise
+            with stream:
+                yield stream, identity, allocated if allocated is not None and allocated >= 0 else None
+                after = self._info(msvcrt.get_osfhandle(descriptor), 0, BasicInfo())
+                if after.modified != basic.modified or after.changed != basic.changed:
+                    raise OSError("File changed while being read")
+        finally:
+            if handle is not None:
+                self._close(handle)
 
     def file_metrics(self, path, expected_size):
         """Return stream allocation and identity from an attribute-only handle."""
