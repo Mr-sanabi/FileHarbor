@@ -3,15 +3,16 @@
 param(
     [string]$ScanRoot,
     [switch]$SoftwareRendering,
-    [Alias('ExperimentalMft')][switch]$Mft
+    [Alias('ExperimentalMft')][switch]$Mft,
+    [ValidateSet('raw', 'ioctl')][string]$MftReader
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Mft) {
+if ($Mft -or $MftReader) {
     $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $currentPrincipal = [Security.Principal.WindowsPrincipal]::new($currentIdentity)
     if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw 'MFT requires an elevated PowerShell. Open PowerShell as administrator and run start-demo.ps1 -Mft again.'
+        throw 'MFT requires an elevated PowerShell. Open PowerShell as administrator and rerun the command.'
     }
 }
 $pythonExecutable = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
@@ -29,6 +30,7 @@ if ($ScanRoot) {
 }
 if ($SoftwareRendering) { $launchArguments += '--software-rendering' }
 if ($Mft) { $launchArguments += '--mft' }
+if ($MftReader) { $launchArguments += @('--mft-reader', $MftReader) }
 Push-Location -LiteralPath $PSScriptRoot
 try {
     & $pythonExecutable @launchArguments

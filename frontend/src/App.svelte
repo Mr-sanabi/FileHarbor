@@ -3,7 +3,7 @@
   import FileTree from './lib/FileTree.svelte';
   import FileFilter from './lib/FileFilter.svelte';
   import DuplicateSearch from './lib/DuplicateSearch.svelte';
-  import { desktopTree } from './lib/desktop-tree';
+  import { afterDesktopPaint, desktopBenchmark, desktopTree } from './lib/desktop-tree';
   import type { ScanStatus } from './lib/desktop-tree';
   import { numberLabel, sizeLabel } from './lib/file-tree';
   import type { ReadChildren, TreeChanges, TreeEntry } from './lib/file-tree';
@@ -52,6 +52,30 @@
   let version = 0;
   let disposed = false;
   let appliedRevision = 0;
+  let benchmark: Awaited<ReturnType<typeof desktopBenchmark>>;
+  let benchmarkSettled = false;
+  let benchmarkObserver: MutationObserver | undefined;
+
+  function reportDesktopReady(status: ScanStatus) {
+    const report = benchmark;
+    if (!report || benchmarkSettled) return;
+    if (status.phase === 'failed' || status.phase === 'cancelled') {
+      benchmarkSettled = true;
+      void report('failed', status.error ?? status.phase);
+    } else if (status.phase === 'completed' && status.root) {
+      const { id, childCount } = status.root;
+      const checkRows = () => {
+        if (!document.getElementById(`tree-row-${id}`)) return;
+        if (childCount && !document.querySelector('.file-tree tr[aria-level="2"]')) return;
+        benchmarkObserver?.disconnect();
+        benchmarkSettled = true;
+        void afterDesktopPaint().then(() => report('ui_ready'));
+      };
+      benchmarkObserver = new MutationObserver(checkRows);
+      benchmarkObserver.observe(document.body, { childList: true, subtree: true, attributes: true });
+      checkRows();
+    }
+  }
 
   function describe(error: unknown) {
     return error instanceof Error ? error.message : 'The directory operation failed.';
@@ -107,6 +131,7 @@
     if (status.phase !== 'scanning') cancelling = false;
     scan = status;
     if (status.phase !== 'scanning') finishScanClock();
+    reportDesktopReady(status);
   }
 
   function updateScanClock() {
@@ -248,10 +273,16 @@
         } else {
           const [path, enabled] = await Promise.all([desktopTree.initialPath(), desktopTree.nativeContextEnabled()]);
           nativeContext = enabled;
+          benchmark = await desktopBenchmark();
+          if (benchmark) {
+            await afterDesktopPaint();
+            await benchmark('window_ready');
+          }
           if (path && !disposed) await start(path);
         }
       } catch (error) {
         message = describe(error);
+        if (benchmark) void benchmark('failed', message);
       } finally {
         busy = false;
       }
@@ -406,9 +437,9 @@
     {#if selectedName}<span class="status-selection" title={selectedName}>{selectedName}</span>{/if}
     {#if sampleMode}
       <span class="status-source">Sample data</span>
-    {:else if scan.scanner}
+    {:else if scan.scanner || scan.mft_reader}
       <span class="status-source" title={scan.scanner_fallback ?? undefined}>
-        Scanner: {scan.scanner}
+        Scanner: {scan.scanner ?? 'MFT'}{scan.mft_reader ? ` (${scan.mft_reader})` : ''}
         {#if scan.scanner_fallback}
           · MFT fallback: {scan.scanner_fallback}{/if}
       </span>

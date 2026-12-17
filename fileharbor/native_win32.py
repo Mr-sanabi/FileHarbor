@@ -9,6 +9,7 @@ from uuid import UUID
 from .shell_menu import HRESULT, LRESULT, OUT_POINTER, POINTER, UINT_PTR, _bind, _check, _method, _release
 
 user = C.WinDLL("user32", use_last_error=True)
+UpdateWindow = _bind(user, "UpdateWindow", W.BOOL, W.HWND)
 gdi = C.WinDLL("gdi32", use_last_error=True)
 kernel = C.WinDLL("kernel32", use_last_error=True)
 controls = C.WinDLL("comctl32", use_last_error=True)

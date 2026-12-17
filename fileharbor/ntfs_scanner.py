@@ -1,6 +1,7 @@
 """Build a read-only tree from NTFS records under explicit administrative access."""
 
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import replace
 import ntpath
 import re
@@ -99,13 +100,27 @@ def _index_records(records, cancelled):
     return root, by_reference, children
 
 
-def _resolve_root(components, root, by_reference, children, cancelled):
+def _ordinal_name_match():
+    import ctypes
+    from ctypes import wintypes
+
+    compare = ctypes.WinDLL("kernel32").CompareStringOrdinal
+    compare.argtypes = (wintypes.LPCWSTR, ctypes.c_int, wintypes.LPCWSTR, ctypes.c_int, wintypes.BOOL)
+    compare.restype = ctypes.c_int
+    return lambda left, right: compare(left, -1, right, -1, True) == 2  # CSTR_EQUAL
+
+
+def _same_folded_name(left, right):
+    return left.casefold() == right.casefold()
+
+
+def _resolve_root(components, root, by_reference, children, cancelled, *, same_name=_same_folded_name):
     for component in components:
         cancelled_check(cancelled)
         siblings = children.get(root, {})
         match = siblings.get(component)
         if match is None:
-            matches = [ref for name, ref in siblings.items() if name.casefold() == component.casefold()]
+            matches = [ref for name, ref in siblings.items() if same_name(name, component)]
             if len(matches) != 1:
                 raise NtfsProbeUnavailable("Selected directory is absent or ambiguous in MFT")
             match = matches[0]
@@ -188,7 +203,7 @@ def _entry(name, reference, record, serial, metadata, volume_handle, metrics_cac
         return Entry(name, False, record.size, None, record.modified, identity, error=str(failure))
 
 
-def _build_tree(path, selected, root, by_reference, children, metadata, serial, volume_handle, cancelled):
+def _build_tree(path, selected, root, by_reference, children, metadata, serial, volume_handle, cancelled, *, timing=None):
     root_record = by_reference[selected]
     if root_record.attributes is None or root_record.reparse_point or root_record.attributes & _BLOCKED:
         raise NtfsProbeUnavailable("MFT scan root is not a traversable directory")
@@ -249,12 +264,18 @@ def _build_tree(path, selected, root, by_reference, children, metadata, serial, 
                 warnings.append({"node_id": node_id, "message": f"{name}: {entry.error}"})
         model.finish_directory(node_id, failed)
         cancelled_check(cancelled)
-    model.aggregate_prepared(cancelled)
+    with timing.measure("aggregation_ns") if timing is not None else nullcontext():
+        model.aggregate_prepared(cancelled)
     cancelled_check(cancelled)
     return PreparedScan(model, skipped, errors, tuple(warnings))
 
 
-def prepare_ntfs_scanner(path: str, cancelled: Event):
+MFT_READERS = ("raw", "ioctl")
+
+
+def prepare_ntfs_scanner(path: str, cancelled: Event, *, reader=None, timing=None):
+    if reader is not None and reader not in MFT_READERS:
+        raise ValueError(f"Unknown MFT reader: {reader}")
     path = ntpath.normpath(path)
     drive, remainder = ntpath.splitdrive(path)
     if not re.fullmatch(r"[a-zA-Z]:", drive) or not remainder.startswith("\\"):
@@ -264,28 +285,41 @@ def prepare_ntfs_scanner(path: str, cancelled: Event):
     try:
         with _open_volume(drive) as volume:
             metadata = WindowsMetadata()
+            probe_options = {} if timing is None else {"timing": timing}
             try:
-                with read_mft_records(drive, cancelled, structural=True, volume=volume) as (geometry, records):
-                    index = _index_records(records, cancelled)
+                options = probe_options.copy()
+                if reader is not None:
+                    options.update(raw_only=reader == "raw", ioctl_only=reader == "ioctl")
+                with timing.measure("parse_ns", excluding="mft_read_ns") if timing is not None else nullcontext():
+                    with read_mft_records(
+                        drive, cancelled, structural=True, volume=volume, **options,
+                    ) as (geometry, records):
+                        index = _index_records(records, cancelled)
             except NtfsRawReadUnsupported:
+                if reader is not None:
+                    raise
                 index = None
             if index is None:
                 # Restart with an empty index after the raw iterator has unwound.
                 cancelled_check(cancelled)
-                with read_mft_records(
-                    drive, cancelled, structural=True, volume=volume, ioctl_only=True,
-                ) as (geometry, records):
-                    index = _index_records(records, cancelled)
+                with timing.measure("parse_ns", excluding="mft_read_ns") if timing is not None else nullcontext():
+                    with read_mft_records(
+                        drive, cancelled, structural=True, volume=volume, ioctl_only=True, **probe_options,
+                    ) as (geometry, records):
+                        index = _index_records(records, cancelled)
             root, by_reference, children = index
-            selected = _resolve_root(components, root, by_reference, children, cancelled)
-            if components:
-                try:
-                    _resolve_conflict(path, (selected,), metadata, geometry.serial)
-                except OSError as error:
-                    raise NtfsProbeUnavailable("Win32 could not confirm the selected NTFS directory reference") from error
-            return _build_tree(
-                path, selected, root, by_reference, children, metadata, geometry.serial, volume[1], cancelled,
-            )
+            with timing.measure("tree_ns", excluding="aggregation_ns") if timing is not None else nullcontext():
+                compare = _ordinal_name_match() if reader is not None and components else _same_folded_name
+                selected = _resolve_root(components, root, by_reference, children, cancelled, same_name=compare)
+                if components:
+                    try:
+                        _resolve_conflict(path, (selected,), metadata, geometry.serial)
+                    except OSError as error:
+                        raise NtfsProbeUnavailable("Win32 could not confirm the selected NTFS directory reference") from error
+                return _build_tree(
+                    path, selected, root, by_reference, children, metadata, geometry.serial, volume[1], cancelled,
+                    timing=timing,
+                )
     except OSError as error:
         code = getattr(error, "winerror", None) or error.errno
         raise NtfsProbeUnavailable(f"Read-only MFT volume access failed (OS error {code})") from error

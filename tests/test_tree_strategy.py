@@ -100,3 +100,20 @@ class TreeStrategyTests(unittest.TestCase):
         self.assertEqual(status["phase"], "cancelled")
         self.assertIsNone(status["scanner"])
         self.assertIsNone(status["root"])
+
+    def test_explicit_mft_reader_refuses_standard_fallback(self):
+        readers = []
+
+        def unavailable(_path, _cancelled, *, reader):
+            readers.append(reader)
+            raise NtfsProbeUnavailable("MFT access unavailable")
+
+        session = self.make_session(prepare_mft=unavailable, mft_reader="raw")
+        session.start("fixture")
+        status = self.wait_for_finish(session)
+        self.assertEqual(readers, ["raw"])
+        self.assertEqual(status["phase"], "failed")
+        self.assertEqual(status["mft_reader"], "raw")
+        self.assertIsNone(status["scanner"])
+        self.assertIsNone(status["scanner_fallback"])
+        self.assertIsNone(status["root"])

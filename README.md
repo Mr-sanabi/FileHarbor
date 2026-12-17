@@ -58,6 +58,48 @@ The prototype starts with the dark theme. Use **Light theme** or **Dark theme** 
 
 Right-click a row or press Shift+F10 to open the classic Windows Shell menu. Start the prototype as a regular user to use this menu. File operations chosen in the menu act on the original items.
 
+### Compare the three MFT versions
+
+Build the WebView2 frontend as above and build the standalone Rust application in release mode. The Rust executable has no Python or WebView2 dependency.
+
+```powershell
+cargo build --release --manifest-path .\rust-native\Cargo.toml
+```
+
+In an elevated PowerShell, run any of the three commands from the repository root. Set `$scanRoot` to an absolute directory on a local NTFS volume. The same directory and reader should be used for each run.
+
+```powershell
+$scanRoot = 'D:\path\to\folder'
+.\start-demo.ps1 -MftReader ioctl -ScanRoot $scanRoot
+.\.venv\Scripts\python.exe -m fileharbor.native --mft-reader ioctl --scan-root $scanRoot
+.\rust-native\target\release\fileharbor-native-rust.exe --mft-reader ioctl --scan-root $scanRoot
+```
+
+The Rust executable also opens without arguments and starts in `ioctl` mode. Run it as administrator, choose a folder with **Browse**, click **Scan / Refresh**, and expand directories in the results. It shows the logical and allocated sizes, the share of the parent, the selected MFT reader and the scan time.
+
+The comparison launches are strict. `raw` reads MFT extents and `ioctl` enumerates MFT FILE records through Windows. Select the same reader explicitly in all three commands. If the selected reader fails, the scan reports an error. The regular WebView2 and Python Win32 launch commands still start in Standard mode. The original WebView2 `-Mft` option retains its existing automatic reader and reported Standard fallback.
+
+For a stable test directory, compare the Python backend shared by its two interfaces with the independent Rust backend:
+
+```powershell
+.\.venv\Scripts\python.exe .\tools\compare_mft.py --scan-root $scanRoot --mft-reader ioctl
+.\.venv\Scripts\python.exe .\tools\compare_mft.py --fixture --mft-reader ioctl
+```
+
+The comparison checks the directory tree by relative path, logical and allocated bytes, file and folder counts, incomplete measurements, hard-link aliases, errors, and skips. The temporary fixture also checks the results against ordinary Win32 metadata for Unicode names, hard links, compressed and sparse files, and a directory symlink. Backend times exclude rendering and JSON export. The Win32 windows can also time publishing the first tree rows. The WebView2 timer stops when the interface receives the completed scan status.
+
+### Desktop benchmark
+
+Build the frontend and the Rust release executable. Use a regular Windows CPython installation or a virtual environment created with it, with `requirements.txt` installed. Run in an elevated PowerShell from the project root:
+
+```powershell
+.\.venv\Scripts\python.exe -B .\tools\benchmark_fileharbor.py
+```
+
+The benchmark starts and closes each desktop application in turn. It runs five scans per version on each of `C:\` and `D:\` using strict MFT IOCTL. Results go to `.cache/benchmarks/<timestamp>/runs.csv` and `report.md`, alongside readiness events and process logs. The report includes first and repeat runs, per-phase timings, sampled peak working set for the application process tree, and differences in volume totals.
+
+Use `--python-exe` to select a separate CPython executable for both Python applications if the launcher environment uses Microsoft Store Python. Store-launched GUI processes can leave the Windows job used for memory sampling. Use `--drives D --rounds 1` for a short verification series or `--output .cache/benchmarks/my-run` to select a new output directory.
+
 ### Run the terminal workspace
 
 Open Windows Terminal and run this from the project directory with Python 3.11 or newer:

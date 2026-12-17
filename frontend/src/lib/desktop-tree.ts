@@ -13,6 +13,7 @@ interface DesktopStatus {
   revision: number;
   phase: 'idle' | 'scanning' | 'completed' | 'cancelled' | 'failed';
   scanner: 'Standard' | 'MFT' | null;
+  mft_reader?: 'raw' | 'ioctl' | null;
   scanner_fallback: string | null;
   path: string;
   root: DesktopNode | null;
@@ -50,6 +51,7 @@ export type DuplicateResults = {
 };
 
 export interface TreeDesktopBridge {
+  tree_benchmark_ready?(stage: 'window_ready' | 'ui_ready' | 'failed', error?: string): Promise<void>;
   tree_initial_path(): Promise<string | null>;
   tree_pick_directory(): Promise<string | null>;
   tree_start(path: string): Promise<DesktopStatus>;
@@ -103,6 +105,14 @@ function scan({ root, ...status }: DesktopStatus): ScanStatus {
 }
 
 let lastFilterStart = Promise.resolve();
+
+export async function desktopBenchmark() {
+  return (await bridge()).tree_benchmark_ready;
+}
+
+export async function afterDesktopPaint() {
+  await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+}
 
 export const desktopTree = {
   async initialPath() {

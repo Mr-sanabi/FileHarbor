@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from .application import Application
 from .folder_groups import user_collection_roots
+from .ntfs_scanner import MFT_READERS
 from .scanner import default_exclusions, local_roots
 from .shell_menu import native_context_available
 from .tree_web_api import TreeWebApi
@@ -80,7 +81,11 @@ def main():
                         help="Diagnostic only: disable WebView2 GPU acceleration for this process.")
     parser.add_argument("--mft", "--experimental-mft", dest="experimental_mft", action="store_true",
                         help="Use the read-only NTFS MFT scanner with explicitly elevated Windows access.")
+    parser.add_argument("--mft-reader", choices=MFT_READERS,
+                        help="Use the specified MFT reader exclusively, without Standard fallback.")
     args = parser.parse_args()
+    if args.mft_reader is not None:
+        args.experimental_mft = True
     if args.experimental_mft and args.database is not None:
         parser.error("MFT analysis does not open a catalog database.")
     entrypoint = ROOT / "frontend" / "dist" / "index.html"
@@ -106,13 +111,19 @@ def main():
 
 
 def run_window(webview, entrypoint, args, database):
+    from .benchmark_events import BenchmarkEvents
     from .tree_session import TreeScanSession
 
+    benchmark = BenchmarkEvents.from_environment()
+    if benchmark is not None and (not args.experimental_mft or not args.mft_reader or not args.scan_root):
+        raise ValueError("Benchmark requires a scan root and strict MFT")
     application = None
     if args.experimental_mft:
         from .ntfs_scanner import prepare_ntfs_scanner
 
-        tree = TreeScanSession(prepare_mft=prepare_ntfs_scanner)
+        benchmark_options = {} if benchmark is None else {"benchmark": benchmark}
+        tree = TreeScanSession(prepare_mft=prepare_ntfs_scanner, mft_reader=getattr(args, "mft_reader", None),
+                               **benchmark_options)
     else:
         roots = args.scan_root if args.scan_root else local_roots()
         application = Application(
@@ -140,16 +151,30 @@ def run_window(webview, entrypoint, args, database):
             initial_path=args.scan_root[0] if args.scan_root else None,
             native_context=native_context,
             ordinary_helper=os.name == "nt" and not native_context,
+            benchmark=benchmark,
         )
         tree_api.expose()
         window.events.closed += tree_api.close
+        if benchmark is not None:
+            def tree_benchmark_ready(stage, error=None):
+                if stage == "window_ready":
+                    benchmark.emit(stage)
+                elif stage == "ui_ready" and tree.status()["phase"] == "completed":
+                    benchmark.emit(stage)
+                    window.destroy()
+                elif stage == "failed":
+                    benchmark.emit("failed", error=error or "WebView scan failed")
+                    window.destroy()
+
+            window.expose(tree_benchmark_ready)
         # Elevated and regular windows can run together, as can different
         # browser flags. Each mode needs its own active WebView2 profile.
         profile = "webview-mft" if args.experimental_mft else "webview"
         if args.software_rendering:
             profile += "-software"
+        storage_path = benchmark.path.parent / "webview" if benchmark is not None else ROOT / ".cache" / profile
         webview.start(gui="edgechromium", http_server=True, debug=args.debug,
-                      private_mode=True, storage_path=str(ROOT / ".cache" / profile))
+                      private_mode=True, storage_path=str(storage_path))
     except BaseException:
         if tree_api is not None:
             tree_api.close()

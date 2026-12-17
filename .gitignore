@@ -31,6 +31,7 @@ dist/
 
 # Local catalog, quarantine state, and SQLite sidecar files
 /data/
+/rust-native/target/
 *.db
 *.db-*
 *.sqlite

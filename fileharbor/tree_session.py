@@ -6,10 +6,11 @@ from dataclasses import dataclass, field
 import os
 from queue import Queue
 from threading import Event, RLock, Thread, current_thread
-from time import monotonic
+from time import monotonic, perf_counter_ns
 
 from .duplicates import FILE_PAGE_SIZE, GROUP_PAGE_SIZE, DuplicateGroup, SearchCancelled, find_duplicates
 from .file_filter import FILTER_PAGE_SIZE, FileFilter
+from .mft_timing import MftTiming
 from .ntfs_probe import NtfsProbeUnavailable
 from .tree_model import ERROR_HISTORY, SORT_FIELDS, PreparedScan, ScanTree
 from .tree_scan import StandardScanner
@@ -39,6 +40,7 @@ class ScanRun:
     revision: int = 0
     model: ScanTree | None = None
     scanner: str | None = None
+    mft_reader: str | None = None
     scanner_fallback: str | None = None
     errors: int = 0
     skipped: int = 0
@@ -53,11 +55,20 @@ class ScanRun:
 class TreeScanSession:
     """Run at most one worker pool. Only the coordinator writes the active tree."""
 
-    def __init__(self, scanner=None, *, prepare_mft=None, workers=4, queue_size=8, batch_size=128):
+    def __init__(self, scanner=None, *, prepare_mft=None, mft_reader=None, workers=4, queue_size=8,
+                 batch_size=128, benchmark=None):
         if any(type(size) is not int or size < 1 for size in (workers, queue_size, batch_size)):
             raise ValueError("Worker, queue and batch sizes must be positive integers")
         self._scanner = scanner if scanner is not None else StandardScanner()
         self._prepare_mft = prepare_mft
+        if mft_reader is not None:
+            from .ntfs_scanner import MFT_READERS, prepare_ntfs_scanner
+
+            if mft_reader not in MFT_READERS:
+                raise ValueError(f"Unknown MFT reader: {mft_reader}")
+            self._prepare_mft = prepare_mft or prepare_ntfs_scanner
+        self._mft_reader = mft_reader
+        self._benchmark = benchmark
         self._workers = workers
         self._queue_size = queue_size
         self._batch_size = batch_size
@@ -78,7 +89,7 @@ class TreeScanSession:
             self._run.cancelled.set()
             if self._run.duplicates is not None:
                 self._run.duplicates.cancelled.set()
-            self._run = ScanRun(self._run.generation + 1, path)
+            self._run = ScanRun(self._run.generation + 1, path, mft_reader=self._mft_reader)
             self._request = self._run
             if self._coordinator is None:
                 self._coordinator = Thread(target=self._serve, name="fileharbor-tree", daemon=True)
@@ -98,6 +109,7 @@ class TreeScanSession:
             "revision": run.revision,
             "phase": run.phase,
             "scanner": run.scanner,
+            "mft_reader": run.mft_reader,
             "scanner_fallback": run.scanner_fallback,
             "path": run.path,
             "root": root,
@@ -307,6 +319,8 @@ class TreeScanSession:
                     if run.phase == "scanning":
                         run.phase = "cancelled" if run.cancelled.is_set() else "completed"
                     self._publish(run)
+                    if self._benchmark is not None and run.phase != "completed":
+                        self._benchmark.emit("failed", error=run.error or run.phase)
 
     def _scan(self, run):
         scanner, root, fallback = self._scanner, None, None
@@ -315,7 +329,13 @@ class TreeScanSession:
             try:
                 # The candidate prepares and validates its data while private.
                 # A fallback must happen before the model or any rows exist.
-                candidate = self._prepare_mft(run.path, run.cancelled)
+                options = {} if run.mft_reader is None else {"reader": run.mft_reader}
+                if self._benchmark is not None:
+                    timing = options["timing"] = MftTiming()
+                    started = perf_counter_ns()
+                candidate = self._prepare_mft(run.path, run.cancelled, **options)
+                if self._benchmark is not None:
+                    timing.scan_elapsed_ns = perf_counter_ns() - started
                 with self._lock:
                     if run.cancelled.is_set():
                         return
@@ -326,10 +346,14 @@ class TreeScanSession:
                         run.warnings.extend(candidate.warnings)
                         run.scanner = "MFT"
                         self._publish(run)
+                        if self._benchmark is not None:
+                            self._benchmark.model_ready(self._status(), timing)
                         return
                 root = candidate.root(run.path)
                 scanner, scanner_name = candidate, "MFT"
             except NtfsProbeUnavailable as error:
+                if run.mft_reader is not None:
+                    raise
                 fallback = str(error)
 
         with self._lock:

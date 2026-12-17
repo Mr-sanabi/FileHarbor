@@ -292,9 +292,9 @@ class NtfsScannerTests(unittest.TestCase):
             self.prepare()
 
     def test_launcher_registers_read_only_provider_only_when_explicitly_enabled(self):
-        for enabled in (False, True):
+        for enabled, reader in ((False, None), (True, None), (True, "raw"), (True, "ioctl")):
             with (
-                self.subTest(enabled=enabled),
+                self.subTest(enabled=enabled, reader=reader),
                 patch("fileharbor.main.Application") as create_application,
                 patch("fileharbor.main.DesktopApi") as desktop_api,
                 patch("fileharbor.main.expose_window_controls"),
@@ -302,12 +302,12 @@ class NtfsScannerTests(unittest.TestCase):
                 patch("fileharbor.tree_session.TreeScanSession") as create_session,
             ):
                 args = SimpleNamespace(
-                    experimental_mft=enabled, scan_root=[Path(_PROJECT)],
+                    experimental_mft=enabled, mft_reader=reader, scan_root=[Path(_PROJECT)],
                     software_rendering=False, debug=False,
                 )
                 webview = MagicMock()
                 run_window(webview, Path("index.html"), args, Path("catalog.sqlite3"))
-                expected = {"prepare_mft": prepare_ntfs_scanner} if enabled else {}
+                expected = {"prepare_mft": prepare_ntfs_scanner, "mft_reader": reader} if enabled else {}
                 create_session.assert_called_once_with(**expected)
                 tree_api.return_value.expose.assert_called_once_with()
                 profile = Path(webview.start.call_args.kwargs["storage_path"]).name
@@ -360,6 +360,28 @@ def enable_ntfs_storage_feature(stream, ioctl, value=None):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+def make_live_fixture(root):
+    nested = root / "nested"
+    nested.mkdir()
+    (root / "empty-dir").mkdir()
+    os.symlink(nested, root / "directory-link", target_is_directory=True)
+    (root / "empty.bin").touch()
+    (root / "resident.bin").write_bytes(b"R" * 263)
+    os.link(root / "resident.bin", nested / "hardlink.bin")
+    (root / "ordinary.bin").write_bytes(os.urandom(137 * 1024))
+    (nested / "Ω отчёт 深层.txt").write_bytes(b"Unicode name")
+    with (root / "sparse.bin").open("w+b") as stream:
+        enable_ntfs_storage_feature(stream, 0x900C4)  # FSCTL_SET_SPARSE
+        stream.seek(1024 * 1024)
+        stream.write(b"S" * 128)
+    for name, length in (("compressed.bin", 1024 * 1024), ("compressed-resident.bin", 263)):
+        with (root / name).open("w+b") as stream:
+            stream.write(b"C" * length)
+            stream.flush()
+            os.fsync(stream.fileno())
+            enable_ntfs_storage_feature(stream, 0x9C040, 1)  # FSCTL_SET_COMPRESSION, default format
+
+
 @unittest.skipUnless(
     os.name == "nt" and os.environ.get("FILEHARBOR_TEST_LIVE_MFT") == "1",
     "set FILEHARBOR_TEST_LIVE_MFT=1 in an elevated Windows process with the repo on NTFS D:",
@@ -371,24 +393,7 @@ class LiveNtfsScannerTests(unittest.TestCase):
             self.skipTest("fixture must be created inside the D: workspace")
         with TemporaryDirectory(prefix=".mft-fixture-", dir=workspace) as temp:
             root = Path(temp)
-            nested = root / "nested"
-            nested.mkdir()
-            (root / "empty-dir").mkdir()
-            os.symlink(nested, root / "directory-link", target_is_directory=True)
-            (root / "empty.bin").touch()
-            (root / "resident.bin").write_bytes(b"R" * 263)
-            os.link(root / "resident.bin", nested / "hardlink.bin")
-            (root / "ordinary.bin").write_bytes(os.urandom(137 * 1024))
-            with (root / "sparse.bin").open("w+b") as stream:
-                enable_ntfs_storage_feature(stream, 0x900C4)  # FSCTL_SET_SPARSE
-                stream.seek(1024 * 1024)
-                stream.write(b"S" * 128)
-            for name, length in (("compressed.bin", 1024 * 1024), ("compressed-resident.bin", 263)):
-                with (root / name).open("w+b") as stream:
-                    stream.write(b"C" * length)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                    enable_ntfs_storage_feature(stream, 0x9C040, 1)  # FSCTL_SET_COMPRESSION, default format
+            make_live_fixture(root)
 
             windows = StandardScanner().windows
             self.assertTrue(windows.attributes(str(root / "sparse.bin")).dwFileAttributes & SPARSE)

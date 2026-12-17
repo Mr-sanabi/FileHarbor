@@ -1,0 +1,847 @@
+//! Read-only NTFS record scanning for a local Windows drive.
+
+mod record;
+mod volume;
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use record::{Name, Record, DATA_COMPRESSED, DATA_SPARSE};
+use volume::{case_equal, invariant_lowercase, path_reference, Volume};
+
+type Result<T> = std::result::Result<T, String>;
+const INDEX_MASK: u64 = (1 << 48) - 1;
+const RESERVED: u64 = 24;
+const ROOT_RECORD: u64 = 5;
+const REPARSE: u32 = 0x400;
+// Bit 0x40000 identifies extended attributes on disk.
+const BLOCKED: u32 = REPARSE | 0x1000 | 0x400000;
+const WOF: u32 = 0x80000017;
+type Metrics = (u64, u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reader {
+    Raw,
+    Ioctl,
+}
+
+#[derive(Debug)]
+pub struct Tree {
+    pub nodes: Vec<Node>,
+    pub errors: usize,
+    pub skipped: usize,
+}
+
+#[derive(Debug)]
+pub struct Node {
+    pub name: Vec<u16>,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub directory: bool,
+    pub logical: Option<u64>,
+    pub allocated: Option<u64>,
+    pub partial: bool,
+    pub allocated_partial: bool,
+    pub files: u64,
+    pub folders: u64,
+    pub hardlink_alias: bool,
+    pub link: bool,
+}
+
+pub fn scan(path: &Path, reader: Reader, cancelled: &AtomicBool) -> Result<Tree> {
+    scan_impl(path, reader, cancelled, None)
+}
+
+#[derive(Default)]
+pub struct ScanStages {
+    pub mft_read: Duration,
+    pub parse: Duration,
+    pub tree: Duration,
+    pub aggregation: Duration,
+}
+
+pub fn scan_measured(
+    path: &Path,
+    reader: Reader,
+    cancelled: &AtomicBool,
+) -> Result<(Tree, ScanStages)> {
+    let mut stages = ScanStages::default();
+    let tree = scan_impl(path, reader, cancelled, Some(&mut stages))?;
+    Ok((tree, stages))
+}
+
+fn scan_impl(
+    path: &Path,
+    reader: Reader,
+    cancelled: &AtomicBool,
+    mut stages: Option<&mut ScanStages>,
+) -> Result<Tree> {
+    check_cancelled(cancelled)?;
+    let (drive, path, components) = local_path(path)?;
+    let mut read_time = stages.as_mut().map(|stages| &mut stages.mft_read);
+    let parse_start = read_time.is_some().then(Instant::now);
+    let (volume, geometry) = measure_read(&mut read_time, || {
+        let volume = Volume::open(drive)?;
+        let geometry = volume.geometry()?;
+        Ok::<_, String>((volume, geometry))
+    })?;
+    let mut index = Index::default();
+    volume.records(
+        &geometry,
+        reader,
+        cancelled,
+        read_time,
+        |ordinal, record| index.insert(ordinal, record),
+    )?;
+    index.resolve_extensions(cancelled)?;
+    let selected = index.resolve_root(&components, cancelled)?;
+    if !components.is_empty() && path_reference(&path, geometry.serial)? != selected {
+        return Err("Win32 could not confirm the selected NTFS directory reference".into());
+    }
+    let tree_start = parse_start.map(|start| {
+        let now = Instant::now();
+        let stages = stages.as_mut().expect("stage timings are enabled");
+        // Reading interleaves with decoding and indexing. Subtract the timed read spans.
+        stages.parse = (now - start).saturating_sub(stages.mft_read);
+        now
+    });
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .encode_wide()
+        .collect();
+    let (mut tree, mut state) =
+        index.tree(&path, name, selected, geometry.serial, &volume, cancelled)?;
+    let aggregation_start = tree_start.map(|start| {
+        let now = Instant::now();
+        stages.as_mut().expect("stage timings are enabled").tree = now - start;
+        now
+    });
+    state.deduplicate(&path, &mut tree, cancelled)?;
+    state.aggregate(&mut tree, cancelled)?;
+    if let (Some(stages), Some(start)) = (stages, aggregation_start) {
+        stages.aggregation = start.elapsed();
+    }
+    check_cancelled(cancelled)?;
+    Ok(tree)
+}
+
+fn measure_read<T>(time: &mut Option<&mut Duration>, read: impl FnOnce() -> T) -> T {
+    if let Some(time) = time.as_deref_mut() {
+        let start = Instant::now();
+        let result = read();
+        *time += start.elapsed();
+        result
+    } else {
+        read()
+    }
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("NTFS scan cancelled".into());
+    }
+    Ok(())
+}
+
+fn timestamp(ticks: u64) -> Option<i64> {
+    (ticks != 0).then(|| (ticks / 10_000) as i64 - 11_644_473_600_000)
+}
+
+fn local_path(path: &Path) -> Result<(char, PathBuf, Vec<Vec<u16>>)> {
+    let mut parts = path.components();
+    let drive = match parts.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(letter) => char::from(letter),
+            _ => return Err("MFT requires an absolute local-drive path".into()),
+        },
+        _ => return Err("MFT requires an absolute local-drive path".into()),
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return Err("MFT requires an absolute local-drive path".into());
+    }
+    let mut components = Vec::new();
+    for component in parts {
+        match component {
+            Component::Normal(name) => {
+                let name: Vec<_> = name.encode_wide().collect();
+                if !valid_component(&name) {
+                    return Err("Invalid component in NTFS path".into());
+                }
+                components.push(name);
+            }
+            Component::ParentDir => {
+                components.pop();
+            }
+            Component::CurDir => {}
+            _ => return Err("Invalid component in NTFS path".into()),
+        }
+    }
+    let mut normalized = PathBuf::from(format!("{drive}:\\"));
+    for component in &components {
+        normalized.push(OsString::from_wide(component));
+    }
+    Ok((drive, normalized, components))
+}
+
+fn valid_component(name: &[u16]) -> bool {
+    !name.is_empty()
+        && name != [46]
+        && name != [46, 46]
+        && name.iter().all(|unit| !matches!(unit, 0 | 47 | 58 | 92))
+}
+
+#[derive(Default)]
+struct Siblings {
+    names: HashMap<Vec<u16>, usize>,
+    entries: Vec<(Vec<u16>, Vec<u64>)>,
+}
+
+#[derive(Default)]
+struct Index {
+    root: u64,
+    records: HashMap<u64, Record>,
+    extensions: HashMap<u64, Record>,
+    children: HashMap<u64, Siblings>,
+}
+
+impl Index {
+    fn insert(&mut self, ordinal: u64, record: Record) -> Result<()> {
+        let reference = (u64::from(record.sequence) << 48) | ordinal;
+        if record.base != 0 {
+            self.extensions.insert(reference, record);
+            return Ok(());
+        }
+        if ordinal == ROOT_RECORD && record.directory {
+            self.root = reference;
+        }
+        if ordinal >= RESERVED {
+            register_names(&mut self.children, reference, &record.names)?;
+        }
+        self.records.insert(reference, record);
+        Ok(())
+    }
+
+    fn resolve_extensions(&mut self, cancelled: &AtomicBool) -> Result<()> {
+        if self.root == 0 {
+            return Err("MFT volume root is missing".into());
+        }
+        for (&reference, record) in &self.extensions {
+            check_cancelled(cancelled)?;
+            let base = self
+                .records
+                .get_mut(&record.base)
+                .filter(|base| base.has_list)
+                .ok_or("MFT extension has no matching base record")?;
+            if base
+                .extensions
+                .as_ref()
+                .is_some_and(|targets| !targets.contains(&reference))
+            {
+                return Err("MFT extension is missing from the base attribute list".into());
+            }
+            if let Some(tag) = record.reparse_tag {
+                base.merge_reparse(tag);
+            }
+            if record.base & INDEX_MASK >= RESERVED {
+                register_names(&mut self.children, record.base, &record.names)?;
+            }
+        }
+        for (&reference, record) in &self.records {
+            if let Some(targets) = &record.extensions {
+                check_cancelled(cancelled)?;
+                for &target in targets {
+                    if target != reference
+                        && !self
+                            .extensions
+                            .get(&target)
+                            .is_some_and(|item| item.base == reference)
+                    {
+                        return Err("MFT attribute list refers to a missing extension".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_root(&self, components: &[Vec<u16>], cancelled: &AtomicBool) -> Result<u64> {
+        let mut selected = self.root;
+        for component in components {
+            check_cancelled(cancelled)?;
+            let siblings = self
+                .children
+                .get(&selected)
+                .ok_or("Selected directory is absent in MFT")?;
+            let exact = siblings.names.get(component).copied();
+            let entry = if let Some(exact) = exact {
+                &siblings.entries[exact]
+            } else {
+                let mut matches = siblings
+                    .entries
+                    .iter()
+                    .filter(|(name, _)| case_equal(name, component));
+                let entry = matches
+                    .next()
+                    .ok_or("Selected directory is absent in MFT")?;
+                if matches.next().is_some() {
+                    return Err("Selected directory is ambiguous in MFT".into());
+                }
+                entry
+            };
+            if entry.1.len() != 1 {
+                return Err("Selected directory has conflicting MFT references".into());
+            }
+            selected = entry.1[0];
+            if !traversable(&self.records[&selected]) {
+                return Err(
+                    "Selected path includes an unverified directory or reparse point".into(),
+                );
+            }
+        }
+        if !traversable(&self.records[&selected]) {
+            return Err("MFT scan root is not a traversable directory".into());
+        }
+        Ok(selected)
+    }
+
+    fn tree(
+        &self,
+        path: &Path,
+        name: Vec<u16>,
+        selected: u64,
+        serial: u64,
+        volume: &Volume,
+        cancelled: &AtomicBool,
+    ) -> Result<(Tree, BuildState)> {
+        let mut tree = Tree {
+            nodes: Vec::new(),
+            errors: 0,
+            skipped: 0,
+        };
+        let mut state = BuildState::default();
+        let root = Node::new(name, None, true, Some(0), Some(0));
+        state.add(&mut tree, root, false);
+        let mut pending = vec![(0, selected)];
+        let mut seen = HashSet::from([selected]);
+        let mut detached = HashSet::new();
+        for &parent in self.children.keys() {
+            check_cancelled(cancelled)?;
+            if !self
+                .records
+                .get(&parent)
+                .is_some_and(|record| record.directory)
+            {
+                detached.insert(parent & INDEX_MASK);
+            }
+        }
+        while let Some((id, parent)) = pending.pop() {
+            check_cancelled(cancelled)?;
+            if (parent == self.root && !detached.is_empty())
+                || (selected != self.root && detached.contains(&(parent & INDEX_MASK)))
+            {
+                state.failed(&mut tree, id);
+            }
+            let Some(siblings) = self.children.get(&parent) else {
+                continue;
+            };
+            for (name, references) in &siblings.entries {
+                check_cancelled(cancelled)?;
+                let reference = if references.len() == 1 {
+                    references[0]
+                } else {
+                    let mut candidate = node_path(path, &tree.nodes, id);
+                    candidate.push(OsString::from_wide(name));
+                    match path_reference(&candidate, serial) {
+                        Ok(found) if references.contains(&found) => found,
+                        _ => {
+                            state.failed(&mut tree, id);
+                            continue;
+                        }
+                    }
+                };
+                let record = &self.records[&reference];
+                let entry = state.entry(volume, record, reference, name.clone(), id);
+                let index = tree.nodes.len();
+                if entry.node.directory && !entry.skipped {
+                    if !seen.insert(reference) {
+                        state.failed(&mut tree, id);
+                        continue;
+                    }
+                    pending.push((index, reference));
+                }
+                tree.errors += usize::from(entry.error);
+                tree.skipped += usize::from(entry.skipped);
+                if entry.hardlink {
+                    state.hardlinks.entry(reference).or_default().push(index);
+                }
+                state.add(&mut tree, entry.node, entry.error || entry.skipped);
+            }
+        }
+        Ok((tree, state))
+    }
+}
+
+fn register_names(
+    children: &mut HashMap<u64, Siblings>,
+    reference: u64,
+    names: &[Name],
+) -> Result<()> {
+    for name in names.iter().filter(|name| name.namespace != 2) {
+        if !valid_component(&name.text) {
+            return Err("MFT contains an invalid path component".into());
+        }
+        let siblings = children.entry(name.parent).or_default();
+        if let Some(index) = siblings.names.get(&name.text) {
+            let (_, references) = &mut siblings.entries[*index];
+            if !references.contains(&reference) {
+                references.push(reference);
+            }
+        } else {
+            siblings
+                .names
+                .insert(name.text.clone(), siblings.entries.len());
+            siblings.entries.push((name.text.clone(), vec![reference]));
+        }
+    }
+    Ok(())
+}
+
+fn traversable(record: &Record) -> bool {
+    record.directory
+        && record.reparse_tag.is_none()
+        && record.attributes.is_some_and(|flags| flags & BLOCKED == 0)
+}
+
+fn parsed_metrics(record: &Record) -> Option<Metrics> {
+    let attributes = record.attributes?;
+    let logical = record.logical?;
+    let mut expected = 0;
+    if attributes & 0x800 != 0 {
+        expected |= DATA_COMPRESSED;
+    }
+    if attributes & 0x200 != 0 {
+        expected |= DATA_SPARSE;
+    }
+    let allocated = if expected == 0 && record.data_flags == 0 {
+        record
+            .allocated
+            .or_else(|| record.resident.then_some((logical + 7) & !7))?
+    } else if record.resident && expected == DATA_COMPRESSED && expected == record.data_flags {
+        logical
+    } else {
+        return None;
+    };
+    Some((logical, allocated))
+}
+
+impl Node {
+    fn new(
+        name: Vec<u16>,
+        parent: Option<usize>,
+        directory: bool,
+        logical: Option<u64>,
+        allocated: Option<u64>,
+    ) -> Self {
+        Self {
+            name,
+            parent,
+            children: Vec::new(),
+            directory,
+            logical,
+            allocated,
+            partial: logical.is_none(),
+            allocated_partial: allocated.is_none(),
+            files: u64::from(!directory),
+            folders: 0,
+            hardlink_alias: false,
+            link: false,
+        }
+    }
+}
+
+struct Entry {
+    node: Node,
+    hardlink: bool,
+    skipped: bool,
+    error: bool,
+}
+
+#[derive(Default)]
+struct BuildState {
+    // A branch can retain an allocation total when at least one file was measured.
+    measured: Vec<bool>,
+    missing: Vec<bool>,
+    incomplete: Vec<bool>,
+    hardlinks: HashMap<u64, Vec<usize>>,
+    metric_cache: HashMap<u64, Metrics>,
+}
+
+impl BuildState {
+    fn add(&mut self, tree: &mut Tree, node: Node, incomplete: bool) {
+        let index = tree.nodes.len();
+        if let Some(parent) = node.parent {
+            tree.nodes[parent].children.push(index);
+        }
+        self.measured
+            .push(!node.directory && node.allocated.is_some());
+        self.missing.push(node.allocated.is_none());
+        self.incomplete.push(incomplete);
+        tree.nodes.push(node);
+    }
+
+    fn failed(&mut self, tree: &mut Tree, id: usize) {
+        tree.errors += 1;
+        tree.nodes[id].partial = true;
+        self.missing[id] = true;
+        self.incomplete[id] = true;
+    }
+
+    fn entry(
+        &mut self,
+        volume: &Volume,
+        record: &Record,
+        reference: u64,
+        name: Vec<u16>,
+        parent: usize,
+    ) -> Entry {
+        let flags = record.attributes.unwrap_or(0);
+        let link = record.reparse_tag.is_some() || flags & REPARSE != 0;
+        let blocked = link || flags & BLOCKED != 0;
+        let wof = record.reparse_tag == Some(WOF) && flags & (BLOCKED & !REPARSE) == 0;
+        let mut hardlink = false;
+        let mut error = false;
+        let mut skipped = false;
+        let (logical, allocated) = if record.directory {
+            error = record.attributes.is_none() && !blocked;
+            skipped = error || blocked;
+            (Some(0), (!skipped).then_some(0))
+        } else if blocked && !wof {
+            skipped = true;
+            (record.logical, None)
+        } else {
+            hardlink = is_hardlink(record);
+            let metrics = if wof {
+                volume.metrics(reference)
+            } else {
+                self.metrics(volume, record, reference, hardlink)
+            };
+            match metrics {
+                Ok((logical, allocated)) => (Some(logical), Some(allocated)),
+                Err(_) if wof => {
+                    error = true;
+                    skipped = true;
+                    hardlink = false;
+                    (None, None)
+                }
+                Err(_) => {
+                    error = true;
+                    (record.logical, None)
+                }
+            }
+        };
+        let mut node = Node::new(name, Some(parent), record.directory, logical, allocated);
+        // A successfully measured WOF file has the same link flag as an ordinary entry.
+        node.link = link && (!wof || skipped);
+        node.partial |= error || skipped;
+        node.allocated_partial |= error || skipped;
+        Entry {
+            node,
+            hardlink,
+            skipped,
+            error,
+        }
+    }
+
+    fn metrics(
+        &mut self,
+        volume: &Volume,
+        record: &Record,
+        reference: u64,
+        hardlink: bool,
+    ) -> Result<Metrics> {
+        if let Some(parsed) = parsed_metrics(record) {
+            return Ok(parsed);
+        }
+        if hardlink {
+            if let Some(metrics) = self.metric_cache.get(&reference) {
+                return Ok(*metrics);
+            }
+        }
+        let (logical, allocated) = volume.metrics(reference)?;
+        if record.logical.is_some_and(|size| size != logical) {
+            return Err("File size changed after MFT was read".into());
+        }
+        let metrics = (logical, allocated);
+        if hardlink {
+            self.metric_cache.insert(reference, metrics);
+        }
+        Ok(metrics)
+    }
+
+    fn deduplicate(&mut self, path: &Path, tree: &mut Tree, cancelled: &AtomicBool) -> Result<()> {
+        for group in self.hardlinks.values().filter(|group| group.len() > 1) {
+            check_cancelled(cancelled)?;
+            let mut ordered = Vec::with_capacity(group.len());
+            for &id in group {
+                let exact: Vec<_> = node_path(path, &tree.nodes, id)
+                    .as_os_str()
+                    .encode_wide()
+                    .collect();
+                let lower = invariant_lowercase(&exact)?;
+                ordered.push((code_points(&lower), code_points(&exact), id));
+            }
+            ordered.sort_unstable();
+            let allocation = ordered
+                .iter()
+                .find_map(|&(_, _, id)| tree.nodes[id].allocated);
+            for (_, _, id) in &ordered[1..] {
+                let node = &mut tree.nodes[*id];
+                node.hardlink_alias = true;
+                node.allocated = allocation.map(|_| 0);
+                self.missing[*id] = false;
+                self.measured[*id] = false;
+            }
+            let owner = ordered[0].2;
+            let node = &mut tree.nodes[owner];
+            node.allocated = allocation;
+            self.missing[owner] = allocation.is_none();
+            self.measured[owner] = allocation.is_some();
+        }
+        Ok(())
+    }
+
+    fn aggregate(&mut self, tree: &mut Tree, cancelled: &AtomicBool) -> Result<()> {
+        for id in (1..tree.nodes.len()).rev() {
+            check_cancelled(cancelled)?;
+            let (ancestors, descendants) = tree.nodes.split_at_mut(id);
+            let child = &descendants[0];
+            let parent_id = child.parent.unwrap();
+            let parent = &mut ancestors[parent_id];
+            parent.logical = Some(sum(parent.logical, child.logical)?);
+            parent.allocated = Some(sum(parent.allocated, child.allocated)?);
+            parent.files += child.files;
+            parent.folders += child.folders + u64::from(child.directory);
+            parent.partial |= child.partial;
+            self.measured[parent_id] |= self.measured[id];
+            self.missing[parent_id] |= self.missing[id];
+            self.incomplete[parent_id] |= self.incomplete[id];
+        }
+        for (id, node) in tree.nodes.iter_mut().enumerate() {
+            if node.directory && self.missing[id] && !self.measured[id] {
+                node.allocated = None;
+            }
+            let unknown_alias = node.hardlink_alias && node.allocated.is_none();
+            node.allocated_partial = self.incomplete[id] || self.missing[id] || unknown_alias;
+        }
+        Ok(())
+    }
+}
+
+fn is_hardlink(record: &Record) -> bool {
+    let mut links = usize::from(record.links);
+    if links > 1 && !record.has_list && links == record.names.len() {
+        links -= record
+            .names
+            .iter()
+            .filter(|name| name.namespace == 2)
+            .count();
+    }
+    links > 1
+}
+
+fn node_path(root: &Path, nodes: &[Node], mut id: usize) -> PathBuf {
+    let mut components = Vec::new();
+    while let Some(parent) = nodes[id].parent {
+        components.push(&nodes[id].name);
+        id = parent;
+    }
+    let mut path = root.to_path_buf();
+    for name in components.into_iter().rev() {
+        path.push(OsString::from_wide(name));
+    }
+    path
+}
+
+fn code_points(units: &[u16]) -> Vec<u32> {
+    // Python compares by code point and allows unpaired surrogate values in strings.
+    char::decode_utf16(units.iter().copied())
+        .map(|unit| match unit {
+            Ok(character) => u32::from(character),
+            Err(error) => u32::from(error.unpaired_surrogate()),
+        })
+        .collect()
+}
+
+fn sum(first: Option<u64>, second: Option<u64>) -> Result<u64> {
+    first
+        .unwrap_or(0)
+        .checked_add(second.unwrap_or(0))
+        .ok_or_else(|| "NTFS size total exceeds 64-bit range".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_and_resident_compressed_metrics_use_ntfs_accounting() {
+        let mut record = Record {
+            attributes: Some(0),
+            resident: true,
+            logical: Some(17),
+            ..Record::default()
+        };
+        assert_eq!(parsed_metrics(&record), Some((17, 24)));
+        record.attributes = Some(0x800);
+        record.data_flags = DATA_COMPRESSED;
+        assert_eq!(parsed_metrics(&record), Some((17, 17)));
+        record.resident = false;
+        record.allocated = Some(4096);
+        assert_eq!(parsed_metrics(&record), None);
+        record.attributes = Some(0x200);
+        record.data_flags = DATA_SPARSE;
+        assert_eq!(parsed_metrics(&record), None);
+        record.attributes = Some(0);
+        record.data_flags = 0;
+        assert_eq!(parsed_metrics(&record), Some((17, 4096)));
+    }
+
+    #[test]
+    fn hardlink_owner_keeps_allocation_and_each_link_keeps_logical_size() {
+        let (mut tree, mut state) = test_tree();
+        test_file(&mut state, &mut tree, "Żółć-💾", Some(4096));
+        test_file(&mut state, &mut tree, "alpha", Some(4096));
+        state.hardlinks.insert(99, vec![1, 2]);
+        let cancel = AtomicBool::new(false);
+        state
+            .deduplicate(Path::new("X:\\"), &mut tree, &cancel)
+            .unwrap();
+        state.aggregate(&mut tree, &cancel).unwrap();
+        assert_eq!(tree.nodes[0].logical, Some(128));
+        assert_eq!(tree.nodes[0].allocated, Some(4096));
+        assert_eq!(tree.nodes[0].files, 2);
+        assert_eq!(tree.nodes[1].allocated, Some(0));
+        assert!(tree.nodes[1].hardlink_alias);
+        assert_eq!(tree.nodes[2].allocated, Some(4096));
+    }
+
+    #[test]
+    fn hardlink_order_uses_invariant_lowercase_then_exact_code_points() {
+        let (mut tree, mut state) = test_tree();
+        test_file(&mut state, &mut tree, "ä", Some(4096));
+        test_file(&mut state, &mut tree, "Ä", Some(4096));
+        test_file(&mut state, &mut tree, "\u{1f4be}", Some(4096));
+        test_file(&mut state, &mut tree, "\u{e000}", Some(4096));
+        let unpaired = Node::new(vec![0xd800], Some(0), false, Some(64), Some(4096));
+        state.add(&mut tree, unpaired, false);
+        test_file(&mut state, &mut tree, "\u{1f600}", Some(4096));
+        state.hardlinks.insert(99, vec![1, 2]);
+        state.hardlinks.insert(100, vec![3, 4]);
+        state.hardlinks.insert(101, vec![5, 6]);
+        let cancel = AtomicBool::new(false);
+        state
+            .deduplicate(Path::new("X:\\"), &mut tree, &cancel)
+            .unwrap();
+        assert!(tree.nodes[1].hardlink_alias);
+        assert!(!tree.nodes[2].hardlink_alias);
+        assert!(tree.nodes[3].hardlink_alias);
+        assert!(!tree.nodes[4].hardlink_alias);
+        assert!(!tree.nodes[5].hardlink_alias);
+        assert!(tree.nodes[6].hardlink_alias);
+        assert_eq!(tree.nodes[5].name, [0xd800]);
+        assert_eq!(code_points(&[0xd800, 0xd83d, 0xdcbe]), [0xd800, 0x1f4be]);
+    }
+
+    #[test]
+    fn skipped_reparse_directory_has_no_allocation_and_marks_parent_partial() {
+        let (mut tree, mut state) = test_tree();
+        let mut node = Node::new(
+            "junction".encode_utf16().collect(),
+            Some(0),
+            true,
+            Some(0),
+            None,
+        );
+        node.link = true;
+        node.partial = true;
+        state.add(&mut tree, node, true);
+        let cancel = AtomicBool::new(false);
+        state.aggregate(&mut tree, &cancel).unwrap();
+        assert!(tree.nodes[0].partial && tree.nodes[0].allocated_partial);
+        assert_eq!(tree.nodes[0].logical, Some(0));
+        assert_eq!(tree.nodes[0].allocated, None);
+        assert_eq!(tree.nodes[0].folders, 1);
+        assert!(tree.nodes[1].children.is_empty());
+    }
+
+    #[test]
+    fn namespace_registration_ignores_dos_and_matches_full_parent_reference() {
+        let parent = (2u64 << 48) | 32;
+        let mut children = HashMap::new();
+        let names = [
+            Name {
+                parent,
+                namespace: 2,
+                text: "SHORT~1".encode_utf16().collect(),
+            },
+            Name {
+                parent,
+                namespace: 1,
+                text: "Żółć-💾".encode_utf16().collect(),
+            },
+            Name {
+                parent,
+                namespace: 3,
+                text: "Żółć-💾".encode_utf16().collect(),
+            },
+        ];
+        register_names(&mut children, 123, &names).unwrap();
+        assert_eq!(children.len(), 1);
+        assert!(!children.contains_key(&((3u64 << 48) | 32)));
+        assert_eq!(
+            children[&parent].entries,
+            [(names[1].text.clone(), vec![123])]
+        );
+        assert_eq!(children[&parent].names[&names[1].text], 0);
+        assert!(!traversable(&Record {
+            directory: true,
+            attributes: Some(0),
+            reparse_tag: Some(0xa0000003),
+            ..Record::default()
+        }));
+    }
+
+    fn test_tree() -> (Tree, BuildState) {
+        let mut tree = Tree {
+            nodes: Vec::new(),
+            errors: 0,
+            skipped: 0,
+        };
+        let mut state = BuildState::default();
+        let root = Node::new(
+            "X:\\".encode_utf16().collect(),
+            None,
+            true,
+            Some(0),
+            Some(0),
+        );
+        state.add(&mut tree, root, false);
+        (tree, state)
+    }
+
+    fn test_file(state: &mut BuildState, tree: &mut Tree, name: &str, allocation: Option<u64>) {
+        let node = Node::new(
+            name.encode_utf16().collect(),
+            Some(0),
+            false,
+            Some(64),
+            allocation,
+        );
+        state.add(tree, node, false);
+    }
+}

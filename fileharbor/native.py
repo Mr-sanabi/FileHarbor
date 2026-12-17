@@ -5,8 +5,11 @@ import ctypes as C
 from ctypes import wintypes as W
 from dataclasses import dataclass
 import os
+from time import monotonic
 import traceback
 
+from .benchmark_events import BenchmarkEvents
+from .ntfs_scanner import MFT_READERS
 from .tree_session import PAGE_LIMIT, TreeScanSession
 
 if os.name == "nt":
@@ -26,7 +29,7 @@ CHILD = 0x50000000  # WS_CHILD | WS_VISIBLE
 TABSTOP = 0x10000
 INDENT = 18
 NAME_INSET = 8
-COLUMN_TITLES = ("Name", "Size", "% of parent")
+COLUMN_TITLES = ("Name", "Size", "Allocated", "% of parent")
 
 # Win32 COLORREF values are stored in BGR order.
 DARK_COLORS = {
@@ -72,10 +75,12 @@ class Row:
     name: str
     depth: int
     size: int | None
+    allocated: int | None
     percent: float | None
     directory: bool
     expandable: bool
     partial: bool
+    allocated_partial: bool
     expanded: bool = False
 
     @classmethod
@@ -86,21 +91,24 @@ class Row:
         else:
             depth = parent.depth + 1
             percent = 100.0 * size / parent.size if size is not None and parent.size else None
-        return cls(node["id"], root_name or node["name"], depth, size, percent,
-                   node["kind"] == "directory", bool(node["child_count"]), node["partial"])
+        return cls(node["id"], root_name or node["name"], depth, size, node["allocated"], percent,
+                   node["kind"] == "directory", bool(node["child_count"]), node["partial"], node["allocated_partial"])
 
     def text(self, column):
         if column == 0:
             return self.name
-        if column == 1:
-            prefix = "≥ " if self.partial and self.size is not None else ""
-            return prefix + format_size(self.size)
+        if column in (1, 2):
+            size, partial = (self.size, self.partial) if column == 1 else (self.allocated, self.allocated_partial)
+            prefix = "≥ " if partial and size is not None else ""
+            return prefix + format_size(size)
         return "—" if self.percent is None else f"{self.percent:.1f}%"
 
 
 class NativeTree:
-    def __init__(self):
-        self.session = TreeScanSession()
+    def __init__(self, *, mft_reader=None, benchmark=None):
+        self.benchmark = benchmark
+        self.session = TreeScanSession(mft_reader=mft_reader, benchmark=benchmark)
+        self.scan_started_at = 0.0
         self.hwnd = self.list = None
         self.rows = []
         self.generation = 0
@@ -108,7 +116,7 @@ class NativeTree:
         self.path = ""
         self.icon_cache = {}
         self.images = None
-        self.column_widths = [540, 128, 172]
+        self.column_widths = [540, 112, 112, 150]
         self.font = win.GetStockObject(17)  # DEFAULT_GUI_FONT
         self.dark = True
         self.brushes = {}
@@ -136,6 +144,9 @@ class NativeTree:
                 raise C.WinError(C.get_last_error())
             win.ShowWindow(self.hwnd, 5)
             win.SetFocus(self.choose_button)
+            if self.benchmark is not None:
+                win.UpdateWindow(self.hwnd)
+                self.benchmark.emit("window_ready")
             if path:
                 self.start_scan(path)
             message = W.MSG()
@@ -206,7 +217,7 @@ class NativeTree:
         win.SendMessage(self.list, 0x2005, 1, 0)  # CCM_SETUNICODEFORMAT
         self.send_list(54, 0, 0x00010020)  # LVM_SETEXTENDEDLISTVIEWSTYLE, double buffer + full row
         for index, title in enumerate(COLUMN_TITLES):
-            column = win.Column(0x7, 1 if index == 1 else 0, self.column_widths[index], title)
+            column = win.Column(0x7, 1 if index in (1, 2) else 0, self.column_widths[index], title)
             self.send_list(97, index, C.addressof(column))  # LVM_INSERTCOLUMNW
         self.header = self.send_list(31)  # LVM_GETHEADER
         if not self.header or not win.SetWindowSubclass(self.header, self.header_proc, 1, 0):
@@ -233,6 +244,9 @@ class NativeTree:
         self.send_list(30, 0, self.column_widths[0])
 
     def start_scan(self, path):
+        if self.benchmark is not None:
+            self.benchmark.emit("scan_started")
+        self.scan_started_at = monotonic()
         status = self.session.start(path)
         self.generation, self.path, self.phase = status["generation"], status["path"], status["phase"]
         self.replace_rows([], reset=True)
@@ -247,8 +261,12 @@ class NativeTree:
             return
         status = self.session.status()
         phase = status["phase"]
+        reader = status["mft_reader"]
+        scanner = f"MFT ({reader})" if reader else status["scanner"] or "Standard"
         if phase == "scanning":
-            win.SetText(self.status_label, f'Scanning…  {status["files"]:,} files  ·  {status["folders"]:,} folders')
+            elapsed = monotonic() - self.scan_started_at
+            win.SetText(self.status_label, f'{scanner} · Scanning… {elapsed:.1f} s · {status["files"]:,} files'
+                        f' · {status["folders"]:,} folders')
             return
         self.phase = phase
         win.EnableWindow(self.stop_button, False)
@@ -258,11 +276,21 @@ class NativeTree:
             self.replace_rows([root, *self.children(root)] if root.expanded else [root], reset=True)
             self.select_row(0)
         if phase == "failed":
-            win.SetText(self.status_label, f'Scan failed. {status["error"] or "Unable to read the folder."}')
+            win.SetText(self.status_label, f'{scanner} · Scan failed. {status["error"] or "Unable to read the folder."}')
+            if self.benchmark is not None:
+                win.PostMessage(self.hwnd, 0x10, 0, 0)  # WM_CLOSE
             return
         caption = "Scan stopped" if phase == "cancelled" else "Scan complete"
-        win.SetText(self.status_label, f'{caption}   ·   {status["files"]:,} files   ·   {status["folders"]:,} folders'
+        elapsed = monotonic() - self.scan_started_at
+        win.SetText(self.status_label, f'{scanner} · {caption} · {elapsed:.1f} s · {status["files"]:,} files'
+                    f'   ·   {status["folders"]:,} folders'
                     f'   ·   {status["errors"]:,} errors   ·   {status["skipped"]:,} skipped')
+        if self.benchmark is not None:
+            win.UpdateWindow(self.list)
+            win.UpdateWindow(self.status_label)
+            if phase == "completed" and self.rows:
+                self.benchmark.emit("ui_ready")
+            win.PostMessage(self.hwnd, 0x10, 0, 0)  # WM_CLOSE
 
     def children(self, row):
         offset = 0
@@ -371,7 +399,7 @@ class NativeTree:
         for index, title in enumerate(COLUMN_TITLES):
             rect = W.RECT()
             if win.SendMessage(self.header, 0x1207, index, C.addressof(rect)):  # HDM_GETITEMRECT
-                align = 2 if index == 1 else 0
+                align = 2 if index in (1, 2) else 0
                 self.draw_text(dc, title, rect.left + 9, rect, rect.right - 11, align)
                 edge = W.RECT(rect.right - 1, rect.top + 4, rect.right, rect.bottom - 3)
                 win.FillRect(dc, C.byref(edge), self.brush("border"))
@@ -408,7 +436,9 @@ class NativeTree:
         win.SetBkMode(dc, 1)  # TRANSPARENT
         win.SetTextColor(dc, self.color(color))
 
-        name_width, size_width, percent_width = (self.send_list(29, index) for index in range(3))
+        name_width, size_width, allocation_width, percent_width = (
+            self.send_list(29, index) for index in range(len(COLUMN_TITLES))
+        )
         name_right = box.left + name_width
         glyph = self.glyph_x(row, box.left)
         icon = glyph + 16
@@ -422,15 +452,17 @@ class NativeTree:
         self.draw_text(dc, row.text(0), icon + 22, box, name_right - 8)
 
         size_right = name_right + size_width
+        allocation_right = size_right + allocation_width
         self.draw_text(dc, row.text(1), name_right + 8, box, size_right - 12, 2)
-        track = W.RECT(size_right + 10, box.top + 2, size_right + percent_width - 11, box.bottom - 2)
+        self.draw_text(dc, row.text(2), size_right + 8, box, allocation_right - 12, 2)
+        track = W.RECT(allocation_right + 10, box.top + 2, allocation_right + percent_width - 11, box.bottom - 2)
         if row.percent is not None and not selected and track.left < track.right:
             win.FillRect(dc, C.byref(track), self.brush("track"))
             bar = W.RECT(track.left, track.top,
                          track.left + round((track.right - track.left) * min(100, row.percent) / 100), track.bottom)
             win.FillRect(dc, C.byref(bar), self.brush("fill"))
             win.SetTextColor(dc, self.color("bar_text"))
-        self.draw_text(dc, row.text(2), track.left, box, track.right, 1)
+        self.draw_text(dc, row.text(3), track.left, box, track.right, 1)
         if state & FOCUSED and active:
             win.DrawFocusRect(dc, C.byref(box))
 
@@ -446,7 +478,7 @@ class NativeTree:
             return 0
         if header.code == -177:  # LVN_GETDISPINFOW
             item = win.DisplayInfo.from_address(address).item
-            if (0 <= item.index < len(self.rows) and 0 <= item.column < 3
+            if (0 <= item.index < len(self.rows) and 0 <= item.column < len(COLUMN_TITLES)
                     and item.mask & 1 and item.text and item.text_capacity):
                 value = self.rows[item.index].text(item.column).encode("utf-16-le", errors="surrogatepass")
                 value = value[:2 * (item.text_capacity - 1)]
@@ -577,12 +609,17 @@ class NativeTree:
 def main(argv=None):
     parser = argparse.ArgumentParser(description="FileHarbor native Win32 tree prototype")
     parser.add_argument("--scan-root", help="directory to scan on startup")
+    parser.add_argument("--mft-reader", choices=MFT_READERS,
+                        help="Use the selected MFT reader exclusively, without Standard fallback.")
     args = parser.parse_args(argv)
     if os.name != "nt":
         parser.exit(1, "The FileHarbor Win32 prototype requires Windows.\n")
+    benchmark = BenchmarkEvents.from_environment()
+    if benchmark is not None and not (args.scan_root and args.mft_reader):
+        parser.error("Benchmark requires a scan root and strict MFT")
     _check(win.OleInitialize(None), "Could not initialize Windows Shell support")
     try:
-        app = NativeTree()
+        app = NativeTree(mft_reader=args.mft_reader, benchmark=benchmark)
         try:
             return app.run(args.scan_root)
         finally:

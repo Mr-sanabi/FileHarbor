@@ -8,7 +8,8 @@ from .shell_menu import show_context_menu
 
 
 class TreeWebApi:
-    def __init__(self, session, window, folder_dialog, initial_path=None, *, native_context=False, ordinary_helper=False):
+    def __init__(self, session, window, folder_dialog, initial_path=None, *, native_context=False,
+                 ordinary_helper=False, benchmark=None):
         self._session = session
         self._window = window
         self._folder_dialog = folder_dialog
@@ -16,6 +17,7 @@ class TreeWebApi:
         self._native_context = native_context
         self._ordinary_helper = OrdinaryMenuHost() if ordinary_helper else None
         self._menu_lock = Lock()
+        self._benchmark = benchmark
 
     def expose(self):
         if self._ordinary_helper is not None:
@@ -55,6 +57,8 @@ class TreeWebApi:
         if not self._menu_lock.acquire(blocking=False):
             raise ValueError("Close the context menu before starting a new scan")
         try:
+            if self._benchmark is not None:
+                self._benchmark.emit("scan_started")
             return self._session.start(path)
         finally:
             self._menu_lock.release()

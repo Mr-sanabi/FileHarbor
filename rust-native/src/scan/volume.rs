@@ -1,0 +1,573 @@
+use std::ffi::{c_void, OsStr};
+use std::io;
+use std::mem::{size_of, MaybeUninit};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use super::record::{decode, u16_at, u32_at, u64_at, Record};
+use super::{check_cancelled, measure_read, Reader, Result, INDEX_MASK};
+
+const VOLUME_DATA: u32 = 0x90064;
+const FILE_RECORD: u32 = 0x90068;
+const BATCH: usize = 1024 * 1024;
+const BLOCKED: u32 = 0x400 | 0x1000 | 0x40000 | 0x400000;
+const OPEN_REPARSE_NO_RECALL: u32 = 0x00300000;
+type Handle = *mut c_void;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn CreateFileW(
+        path: *const u16,
+        access: u32,
+        share: u32,
+        security: *mut c_void,
+        disposition: u32,
+        flags: u32,
+        template: Handle,
+    ) -> Handle;
+    fn CloseHandle(handle: Handle) -> i32;
+    fn DeviceIoControl(
+        handle: Handle,
+        code: u32,
+        input: *const c_void,
+        input_len: u32,
+        output: *mut c_void,
+        output_len: u32,
+        transferred: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn SetFilePointerEx(handle: Handle, distance: i64, position: *mut i64, method: u32) -> i32;
+    fn ReadFile(
+        handle: Handle,
+        output: *mut c_void,
+        length: u32,
+        transferred: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn OpenFileById(
+        volume: Handle,
+        id: *const FileIdDescriptor,
+        access: u32,
+        share: u32,
+        security: *mut c_void,
+        flags: u32,
+    ) -> Handle;
+    fn GetFileInformationByHandleEx(handle: Handle, class: i32, info: *mut c_void, len: u32)
+        -> i32;
+    fn CompareStringOrdinal(
+        first: *const u16,
+        first_len: i32,
+        second: *const u16,
+        second_len: i32,
+        ignore_case: i32,
+    ) -> i32;
+    fn LCMapStringEx(
+        locale: *const u16,
+        flags: u32,
+        source: *const u16,
+        source_len: i32,
+        destination: *mut u16,
+        destination_len: i32,
+        version: *const c_void,
+        reserved: *mut c_void,
+        sort_handle: isize,
+    ) -> i32;
+}
+
+#[repr(C)]
+struct FileIdDescriptor {
+    size: u32,
+    kind: i32,
+    id: [u64; 2],
+}
+
+#[repr(C)]
+struct BasicInfo {
+    created: i64,
+    accessed: i64,
+    modified: i64,
+    changed: i64,
+    attributes: u32,
+}
+
+#[repr(C)]
+struct StandardInfo {
+    allocated: i64,
+    logical: i64,
+    links: u32,
+    delete_pending: u8,
+    directory: u8,
+}
+
+#[repr(C)]
+struct CompressionInfo {
+    allocated: i64,
+    format: u16,
+    shifts: [u8; 3],
+    reserved: [u8; 3],
+}
+
+#[repr(C)]
+struct AttributeTagInfo {
+    attributes: u32,
+    tag: u32,
+}
+
+#[repr(C)]
+struct FileIdInfo {
+    serial: u64,
+    id: [u64; 2],
+}
+
+pub(super) fn case_equal(first: &[u16], second: &[u16]) -> bool {
+    if first.len() > i32::MAX as usize || second.len() > i32::MAX as usize {
+        return false;
+    }
+    // Both buffers are valid for the explicit character counts.
+    unsafe {
+        CompareStringOrdinal(
+            first.as_ptr(),
+            first.len() as i32,
+            second.as_ptr(),
+            second.len() as i32,
+            1,
+        ) == 2
+    }
+}
+
+pub(super) fn invariant_lowercase(path: &[u16]) -> Result<Vec<u16>> {
+    let length =
+        i32::try_from(path.len()).map_err(|_| "NTFS path is too long for lowercase mapping")?;
+    let invariant = [0];
+    let lowercase = 0x100;
+    // The invariant locale name is null-terminated. The source uses its explicit UTF-16 length.
+    let needed = unsafe {
+        LCMapStringEx(
+            invariant.as_ptr(),
+            lowercase,
+            path.as_ptr(),
+            length,
+            null_mut(),
+            0,
+            null(),
+            null_mut(),
+            0,
+        )
+    };
+    if needed == 0 {
+        return Err(os_error("NTFS path lowercase mapping failed"));
+    }
+    let mut mapped = vec![0; needed as usize];
+    // The buffers are non-overlapping and the destination has the queried capacity.
+    let written = unsafe {
+        LCMapStringEx(
+            invariant.as_ptr(),
+            lowercase,
+            path.as_ptr(),
+            length,
+            mapped.as_mut_ptr(),
+            needed,
+            null(),
+            null_mut(),
+            0,
+        )
+    };
+    if written == 0 {
+        return Err(os_error("NTFS path lowercase mapping failed"));
+    }
+    mapped.truncate(written as usize);
+    Ok(mapped)
+}
+
+struct File(Handle);
+
+impl Drop for File {
+    fn drop(&mut self) {
+        // A successful Windows open transfers ownership of this handle.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn os_error(operation: &str) -> String {
+    format!("{operation}: {}", io::Error::last_os_error())
+}
+
+fn wide(text: &OsStr) -> Result<Vec<u16>> {
+    let mut buffer: Vec<_> = text.encode_wide().collect();
+    if buffer.contains(&0) {
+        return Err("NTFS path contains a null character".into());
+    }
+    buffer.push(0);
+    Ok(buffer)
+}
+
+impl File {
+    fn open(path: &OsStr, access: u32, share: u32, flags: u32) -> Result<Self> {
+        let path = wide(path)?;
+        // The path is null-terminated and no optional pointers are supplied.
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                access,
+                share,
+                null_mut(),
+                3,
+                flags,
+                null_mut(),
+            )
+        };
+        Self::from_open(handle, "Read-only NTFS open failed")
+    }
+
+    fn from_open(handle: Handle, operation: &str) -> Result<Self> {
+        if handle as isize == -1 {
+            return Err(os_error(operation));
+        }
+        Ok(Self(handle))
+    }
+
+    // Callers pair each repr(C) output type with its Windows information class.
+    unsafe fn info<T>(&self, class: i32) -> Result<T> {
+        let mut info = MaybeUninit::<T>::uninit();
+        if unsafe {
+            GetFileInformationByHandleEx(
+                self.0,
+                class,
+                info.as_mut_ptr().cast(),
+                size_of::<T>() as u32,
+            )
+        } == 0
+        {
+            return Err(os_error("Read-only NTFS metadata query failed"));
+        }
+        Ok(unsafe { info.assume_init() })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Geometry {
+    pub serial: u64,
+    sector: u64,
+    cluster: u64,
+    record: usize,
+    clusters: u64,
+    valid: u64,
+    start: u64,
+    version: (u16, u16),
+}
+
+impl Geometry {
+    fn decode(data: &[u8]) -> Result<Self> {
+        if data.len() < 104 || !(8..=data.len() - 96).contains(&(u32_at(data, 96) as usize)) {
+            return Err("NTFS volume geometry or version is incomplete".into());
+        }
+        let geometry = Self {
+            serial: u64_at(data, 0),
+            sector: u64::from(u32_at(data, 40)),
+            cluster: u64::from(u32_at(data, 44)),
+            record: u32_at(data, 48) as usize,
+            clusters: u64_at(data, 16),
+            valid: u64_at(data, 56),
+            start: u64_at(data, 64),
+            version: (u16_at(data, 100), u16_at(data, 102)),
+        };
+        if !matches!(geometry.version, (3, 0) | (3, 1))
+            || geometry.sector != 512
+            || !(512..=65536).contains(&geometry.record)
+            || !geometry.record.is_power_of_two()
+            || !geometry.cluster.is_power_of_two()
+            || geometry.cluster % geometry.record as u64 != 0
+            || geometry.start == 0
+            || geometry.start >= geometry.clusters
+            || geometry.valid % geometry.record as u64 != 0
+            || !(6..=2_000_000).contains(&geometry.count())
+            || geometry.clusters.checked_mul(geometry.cluster).is_none()
+        {
+            return Err("Unsupported geometry, NTFS version or oversized MFT".into());
+        }
+        Ok(geometry)
+    }
+
+    fn count(&self) -> u64 {
+        self.valid / self.record as u64
+    }
+}
+
+pub(super) struct Volume(File);
+
+impl Volume {
+    pub fn open(drive: char) -> Result<Self> {
+        let root = [drive as u16, 58, 92, 0];
+        // The root is a null-terminated local-drive path.
+        if !matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3) {
+            return Err("Select a local fixed or removable NTFS volume".into());
+        }
+        let device = format!(r"\\.\{drive}:");
+        Ok(Self(File::open(OsStr::new(&device), 0x80000000, 3, 0)?))
+    }
+
+    pub fn geometry(&self) -> Result<Geometry> {
+        let mut response = [0; 4096];
+        let transferred = self.ioctl(VOLUME_DATA, &[], &mut response)?;
+        Geometry::decode(&response[..transferred])
+    }
+
+    fn ioctl(&self, code: u32, input: &[u8], output: &mut [u8]) -> Result<usize> {
+        let mut transferred = 0;
+        let input_ptr = if input.is_empty() {
+            null()
+        } else {
+            input.as_ptr().cast()
+        };
+        // The synchronous call receives the exact byte lengths of both live buffers.
+        let status = unsafe {
+            DeviceIoControl(
+                self.0 .0,
+                code,
+                input_ptr,
+                input.len() as u32,
+                output.as_mut_ptr().cast(),
+                output.len() as u32,
+                &mut transferred,
+                null_mut(),
+            )
+        };
+        if status == 0 {
+            return Err(os_error(if code == FILE_RECORD {
+                "MFT record IOCTL failed"
+            } else {
+                "NTFS volume geometry IOCTL failed"
+            }));
+        }
+        if transferred as usize > output.len() {
+            return Err("Invalid NTFS IOCTL reply size".into());
+        }
+        Ok(transferred as usize)
+    }
+
+    fn file_record<'a>(
+        &self,
+        geometry: &Geometry,
+        number: u64,
+        buffer: &'a mut [u8],
+    ) -> Result<(u64, &'a mut [u8])> {
+        let transferred = self.ioctl(FILE_RECORD, &number.to_le_bytes(), buffer)?;
+        if transferred < 12 + geometry.record || u32_at(buffer, 8) as usize != geometry.record {
+            return Err("Invalid MFT record IOCTL reply length".into());
+        }
+        let reference = u64_at(buffer, 0);
+        if reference & INDEX_MASK > number {
+            return Err("MFT record IOCTL returned an out-of-range record".into());
+        }
+        Ok((reference, &mut buffer[12..12 + geometry.record]))
+    }
+
+    fn raw_read<'a>(
+        &self,
+        g: &Geometry,
+        offset: u64,
+        len: usize,
+        buffer: &'a mut [u8],
+    ) -> Result<&'a mut [u8]> {
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or("Raw MFT read offset overflow")?;
+        if offset % g.sector != 0
+            || len == 0
+            || len > BATCH
+            || len as u64 % g.sector != 0
+            || end > g.clusters * g.cluster
+            || end >= i64::MAX as u64
+        {
+            return Err("Raw MFT read outside the aligned volume range".into());
+        }
+        let alignment = buffer.as_ptr().align_offset(g.sector as usize);
+        let output = &mut buffer[alignment..alignment + len];
+        let mut transferred = 0;
+        // The byte offset is signed-range checked and the read buffer meets the sector alignment.
+        unsafe {
+            if SetFilePointerEx(self.0 .0, offset as i64, null_mut(), 0) == 0
+                || ReadFile(
+                    self.0 .0,
+                    output.as_mut_ptr().cast(),
+                    len as u32,
+                    &mut transferred,
+                    null_mut(),
+                ) == 0
+            {
+                return Err(os_error("Raw MFT read failed"));
+            }
+        }
+        if transferred as usize != len {
+            return Err("Short read from the MFT extent".into());
+        }
+        Ok(output)
+    }
+
+    pub fn records(
+        &self,
+        g: &Geometry,
+        reader: Reader,
+        cancelled: &AtomicBool,
+        mut read_time: Option<&mut Duration>,
+        mut add: impl FnMut(u64, Record) -> Result<()>,
+    ) -> Result<()> {
+        let mut ioctl_buffer = vec![0; g.record + 15];
+        match reader {
+            Reader::Ioctl => {
+                let mut number = g.count() - 1;
+                loop {
+                    check_cancelled(cancelled)?;
+                    let (reference, data) = measure_read(&mut read_time, || {
+                        self.file_record(g, number, &mut ioctl_buffer)
+                    })?;
+                    let ordinal = reference & INDEX_MASK;
+                    let record = decode(data, false, false)
+                        .map_err(|why| format!("MFT record {ordinal}: {why}"))?;
+                    if reference >> 48 != 0 && reference >> 48 != u64::from(record.sequence) {
+                        return Err("MFT record sequence changed during IOCTL enumeration".into());
+                    }
+                    add(ordinal, record)?;
+                    if ordinal == 0 {
+                        break;
+                    }
+                    number = ordinal - 1;
+                }
+            }
+            Reader::Raw => {
+                let mut storage = vec![0; BATCH + g.sector as usize - 1];
+                let start = g.start * g.cluster;
+                let (reference, ioctl_header) =
+                    measure_read(&mut read_time, || self.file_record(g, 0, &mut ioctl_buffer))?;
+                let raw_header = measure_read(&mut read_time, || {
+                    self.raw_read(g, start, g.record, &mut storage)
+                })?
+                .to_vec();
+                let header = decode(&mut raw_header.clone(), true, true)?;
+                if (reference >> 48 != 0 && reference >> 48 != u64::from(header.sequence))
+                    || header != decode(ioctl_header, false, true)?
+                    || header.runs.first().map(|run| run.0) != Some(g.start)
+                    || header.logical != Some(g.valid)
+                {
+                    return Err("Raw MFT extent map does not match NTFS volume metadata".into());
+                }
+                validate_extents(g, &header.runs)?;
+                let mut remaining = g.valid;
+                let mut ordinal = 0;
+                for (offset, clusters) in header.runs {
+                    let extent = remaining.min(clusters * g.cluster);
+                    for relative in (0..extent).step_by(BATCH) {
+                        check_cancelled(cancelled)?;
+                        let len = (extent - relative).min(BATCH as u64) as usize;
+                        let batch = measure_read(&mut read_time, || {
+                            self.raw_read(g, offset * g.cluster + relative, len, &mut storage)
+                        })?;
+                        for data in batch.chunks_exact_mut(g.record) {
+                            check_cancelled(cancelled)?;
+                            if ordinal == 0 && data != raw_header {
+                                return Err("MFT base changed before the raw scan".into());
+                            }
+                            if &data[..4] == b"FILE" {
+                                if u16_at(data, 22) & 1 != 0 {
+                                    let record = decode(data, true, false)
+                                        .map_err(|why| format!("MFT record {ordinal}: {why}"))?;
+                                    add(ordinal, record)?;
+                                }
+                            } else if data.iter().any(|&byte| byte != 0) {
+                                return Err(format!(
+                                    "Non-FILE record {ordinal} in the initialized MFT"
+                                ));
+                            }
+                            ordinal += 1;
+                        }
+                    }
+                    remaining -= extent;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                if remaining != 0
+                    || measure_read(&mut read_time, || {
+                        self.raw_read(g, start, g.record, &mut storage)
+                    })? != raw_header
+                {
+                    return Err(
+                        "Raw MFT stream truncated or extent map changed during the scan".into(),
+                    );
+                }
+            }
+        }
+        if measure_read(&mut read_time, || self.geometry())? != *g {
+            return Err("MFT geometry changed during enumeration".into());
+        }
+        Ok(())
+    }
+
+    pub fn metrics(&self, reference: u64) -> Result<(u64, u64)> {
+        let id = FileIdDescriptor {
+            size: size_of::<FileIdDescriptor>() as u32,
+            kind: 0,
+            id: [reference, 0],
+        };
+        // FILE_READ_ATTRIBUTES, share all, and suppress reparse traversal and recall.
+        let handle =
+            unsafe { OpenFileById(self.0 .0, &id, 0x80, 7, null_mut(), OPEN_REPARSE_NO_RECALL) };
+        let file = File::from_open(handle, "Read-only NTFS metadata open by file ID failed")?;
+        let basic: BasicInfo = unsafe { file.info(0)? };
+        if basic.attributes & (BLOCKED | 0x10) != 0 {
+            return Err("File is unavailable or has become a reparse point".into());
+        }
+        let standard: StandardInfo = unsafe { file.info(1)? };
+        if standard.delete_pending != 0 || standard.directory != 0 || standard.logical < 0 {
+            return Err("File changed during scan".into());
+        }
+        let allocation = if basic.attributes & (0x200 | 0x800) != 0 {
+            let compressed: CompressionInfo = unsafe { file.info(8)? };
+            compressed.allocated
+        } else {
+            standard.allocated
+        };
+        if allocation < 0 {
+            return Err("File allocation is unavailable".into());
+        }
+        Ok((standard.logical as u64, allocation as u64))
+    }
+}
+
+pub(super) fn path_reference(path: &Path, serial: u64) -> Result<u64> {
+    let mut extended = std::ffi::OsString::from(r"\\?\");
+    extended.push(path);
+    let file = File::open(&extended, 0x80, 7, OPEN_REPARSE_NO_RECALL | 0x02000000)?;
+    let tag: AttributeTagInfo = unsafe { file.info(9)? };
+    let standard: StandardInfo = unsafe { file.info(1)? };
+    if tag.attributes & BLOCKED != 0 || standard.delete_pending != 0 {
+        return Err("Path is unavailable or has become a reparse point".into());
+    }
+    let info: FileIdInfo = unsafe { file.info(18)? };
+    if info.serial != serial || info.id[1] != 0 {
+        return Err("The path does not match the selected NTFS volume".into());
+    }
+    Ok(info.id[0])
+}
+
+fn validate_extents(g: &Geometry, runs: &[(u64, u64)]) -> Result<()> {
+    let mut physical = runs.to_vec();
+    physical.sort_unstable();
+    let mut previous_end = 0;
+    let mut clusters = 0;
+    for (start, count) in physical {
+        if start < previous_end || start >= g.clusters || count > g.clusters - start {
+            return Err("Overlapping or out-of-volume MFT extents".into());
+        }
+        previous_end = start + count;
+        clusters += count;
+    }
+    if clusters * g.cluster < g.valid {
+        return Err("MFT extents do not cover the initialized stream".into());
+    }
+    Ok(())
+}

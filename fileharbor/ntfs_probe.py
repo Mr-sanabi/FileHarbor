@@ -431,15 +431,18 @@ def read_test_volume_record(drive: str, record_number: int) -> tuple[VolumeGeome
 
 
 @contextmanager
-def read_mft_records(drive, cancelled, *, record_limit=None, structural=False, volume=None, ioctl_only=False):
+def read_mft_records(drive, cancelled, *, record_limit=None, structural=False, volume=None,
+                     ioctl_only=False, raw_only=False, timing=None):
     """Yield volume geometry and decoded in-use MFT records."""
     if record_limit is not None and (type(record_limit) is not int or record_limit < 1):
         raise ValueError("Invalid NTFS sample limit")
-    allow_ioctl = structural and record_limit is None
+    allow_ioctl = structural and record_limit is None and not raw_only
     if ioctl_only and not allow_ioctl:
         raise ValueError("Record IOCTL requires an unlimited structural scan")
 
     with (_open_volume(drive) if volume is None else nullcontext(volume)) as (kernel, device, ioctl):
+        if timing is not None:
+            ioctl = timing.wrap_read(ioctl)
         geometry = decode_volume_geometry(ioctl(_FSCTL_GET_NTFS_VOLUME_DATA, b"", 4096))
         sector, record = geometry.bytes_per_sector, geometry.bytes_per_record
         cluster, valid = geometry.bytes_per_cluster, geometry.mft_valid_bytes
@@ -454,10 +457,14 @@ def read_mft_records(drive, cancelled, *, record_limit=None, structural=False, v
 
         if not ioctl_only:
             read_bytes = _raw_mft_reader(kernel, device, geometry, cancelled, allow_ioctl=allow_ioctl)
+            if timing is not None:
+                read_bytes = timing.wrap_read(read_bytes)
             reference, ioctl_header = _read_record_ioctl(ioctl, geometry, 0)
             try:
                 header_bytes = read_bytes(geometry.mft_start_cluster * cluster, record)
             except NtfsRawReadUnsupported:
+                if raw_only:
+                    raise
                 # The driver supports record IOCTL but rejected the raw header read.
                 del read_bytes
             else:

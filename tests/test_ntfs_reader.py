@@ -89,7 +89,7 @@ class _ReaderVolume:
         record = self.root if ordinal else self.header
         return struct.pack("<QI", ordinal, len(record)) + record
 
-    def prepare(self):
+    def prepare(self, **options):
         error = OSError("raw I/O failed")
         error.winerror = self.error
         with (
@@ -98,7 +98,7 @@ class _ReaderVolume:
             patch.object(ctypes, "get_last_error", return_value=self.error, create=True),
             patch.object(ctypes, "WinError", return_value=error, create=True),
         ):
-            return ntfs_scanner.prepare_ntfs_scanner("D:\\", Event())
+            return ntfs_scanner.prepare_ntfs_scanner("D:\\", Event(), **options)
 
 
 class NtfsReaderTests(unittest.TestCase):
@@ -262,6 +262,16 @@ class NtfsReaderTests(unittest.TestCase):
                 self.assertEqual(volume.raw_lengths, [_RECORD_SIZE])
                 self.assertEqual(volume.record_requests, [0, 5, 4])
                 self.assertEqual(volume.geometry_queries, 2)
+
+    def test_explicit_mft_readers_do_not_switch_transports(self):
+        raw = _ReaderVolume(fail_at=3, error=50)
+        with self.assertRaisesRegex(NtfsProbeUnavailable, "OS error 50"):
+            raw.prepare(reader="raw")
+        self.assertEqual(raw.record_requests, [0])
+        ioctl = _ReaderVolume()
+        self.assertEqual(ioctl.prepare(reader="ioctl").errors, 0)
+        self.assertEqual(ioctl.raw_lengths, [])
+        self.assertEqual(ioctl.record_requests, [5, 4])
 
     def test_structural_scan_restarts_ioctl_after_late_raw_failure(self):
         reads = [_RECORD_SIZE, _CLUSTER, _VALID_BYTES - _CLUSTER, _RECORD_SIZE]
