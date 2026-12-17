@@ -21,7 +21,7 @@ const REPARSE: u32 = 0x400;
 // Bit 0x40000 identifies extended attributes on disk.
 const BLOCKED: u32 = REPARSE | 0x1000 | 0x400000;
 const WOF: u32 = 0x80000017;
-type Metrics = (u64, u64);
+type Metrics = (u64, u64, Option<i64>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reader {
@@ -50,6 +50,8 @@ pub struct Node {
     pub folders: u64,
     pub hardlink_alias: bool,
     pub link: bool,
+    pub skipped: bool,
+    pub modified: Option<i64>,
 }
 
 pub fn scan(path: &Path, reader: Reader, cancelled: &AtomicBool) -> Result<Tree> {
@@ -324,7 +326,8 @@ impl Index {
             skipped: 0,
         };
         let mut state = BuildState::default();
-        let root = Node::new(name, None, true, Some(0), Some(0));
+        let mut root = Node::new(name, None, true, Some(0), Some(0));
+        root.modified = self.records.get(&selected).and_then(|record| record.modified);
         state.add(&mut tree, root, false);
         let mut pending = vec![(0, selected)];
         let mut seen = HashSet::from([selected]);
@@ -436,7 +439,7 @@ fn parsed_metrics(record: &Record) -> Option<Metrics> {
     } else {
         return None;
     };
-    Some((logical, allocated))
+    Some((logical, allocated, record.modified))
 }
 
 impl Node {
@@ -460,6 +463,8 @@ impl Node {
             folders: 0,
             hardlink_alias: false,
             link: false,
+            skipped: false,
+            modified: None,
         }
     }
 }
@@ -516,6 +521,7 @@ impl BuildState {
         let mut hardlink = false;
         let mut error = false;
         let mut skipped = false;
+        let mut modified = record.modified;
         let (logical, allocated) = if record.directory {
             error = record.attributes.is_none() && !blocked;
             skipped = error || blocked;
@@ -531,7 +537,10 @@ impl BuildState {
                 self.metrics(volume, record, reference, hardlink)
             };
             match metrics {
-                Ok((logical, allocated)) => (Some(logical), Some(allocated)),
+                Ok((logical, allocated, timestamp)) => {
+                    modified = timestamp;
+                    (Some(logical), Some(allocated))
+                }
                 Err(_) if wof => {
                     error = true;
                     skipped = true;
@@ -547,6 +556,8 @@ impl BuildState {
         let mut node = Node::new(name, Some(parent), record.directory, logical, allocated);
         // A successfully measured WOF file has the same link flag as an ordinary entry.
         node.link = link && (!wof || skipped);
+        node.skipped = skipped;
+        node.modified = modified;
         node.partial |= error || skipped;
         node.allocated_partial |= error || skipped;
         Entry {
@@ -572,11 +583,11 @@ impl BuildState {
                 return Ok(*metrics);
             }
         }
-        let (logical, allocated) = volume.metrics(reference)?;
+        let (logical, allocated, modified) = volume.metrics(reference)?;
         if record.logical.is_some_and(|size| size != logical) {
             return Err("File size changed after MFT was read".into());
         }
-        let metrics = (logical, allocated);
+        let metrics = (logical, allocated, record.modified.or(modified));
         if hardlink {
             self.metric_cache.insert(reference, metrics);
         }
@@ -654,7 +665,7 @@ fn is_hardlink(record: &Record) -> bool {
     links > 1
 }
 
-fn node_path(root: &Path, nodes: &[Node], mut id: usize) -> PathBuf {
+pub(crate) fn node_path(root: &Path, nodes: &[Node], mut id: usize) -> PathBuf {
     let mut components = Vec::new();
     while let Some(parent) = nodes[id].parent {
         components.push(&nodes[id].name);
@@ -696,10 +707,10 @@ mod tests {
             logical: Some(17),
             ..Record::default()
         };
-        assert_eq!(parsed_metrics(&record), Some((17, 24)));
+        assert_eq!(parsed_metrics(&record), Some((17, 24, None)));
         record.attributes = Some(0x800);
         record.data_flags = DATA_COMPRESSED;
-        assert_eq!(parsed_metrics(&record), Some((17, 17)));
+        assert_eq!(parsed_metrics(&record), Some((17, 17, None)));
         record.resident = false;
         record.allocated = Some(4096);
         assert_eq!(parsed_metrics(&record), None);
@@ -708,7 +719,7 @@ mod tests {
         assert_eq!(parsed_metrics(&record), None);
         record.attributes = Some(0);
         record.data_flags = 0;
-        assert_eq!(parsed_metrics(&record), Some((17, 4096)));
+        assert_eq!(parsed_metrics(&record), Some((17, 4096, None)));
     }
 
     #[test]

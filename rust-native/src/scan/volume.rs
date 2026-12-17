@@ -507,7 +507,7 @@ impl Volume {
         Ok(())
     }
 
-    pub fn metrics(&self, reference: u64) -> Result<(u64, u64)> {
+    pub fn metrics(&self, reference: u64) -> Result<super::Metrics> {
         let id = FileIdDescriptor {
             size: size_of::<FileIdDescriptor>() as u32,
             kind: 0,
@@ -534,7 +534,8 @@ impl Volume {
         if allocation < 0 {
             return Err("File allocation is unavailable".into());
         }
-        Ok((standard.logical as u64, allocation as u64))
+        let modified = u64::try_from(basic.modified).ok().and_then(super::timestamp);
+        Ok((standard.logical as u64, allocation as u64, modified))
     }
 }
 
