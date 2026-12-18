@@ -5,7 +5,6 @@
 # Local Codex configuration, instructions, skills, and design tooling
 .codex/
 .agents/
-AGENTS.md
 AGENTS.override.md
 .impeccable/
 

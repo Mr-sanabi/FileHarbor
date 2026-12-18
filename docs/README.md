@@ -9,7 +9,7 @@
 
 ## Архитектура и известные проблемы
 
-- [Архитектура FileHarbor](architecture/ARCHITECTURE.md) — стек, границы компонентов, ранний каталог SQLite и стратегии сканирования Standard и MFT.
+- [Архитектура FileHarbor](architecture/ARCHITECTURE.md) — Rust, Win32, MFT и граница прав Windows Shell.
 - [Интеграция исследований в M2](architecture/RESEARCH_INTEGRATION.md) — решения по модели дерева, сканеру и интерфейсу, результаты и ограничения M2.
 - [Известные проблемы](KNOWN_ISSUES.md) — отчёты о раннем демо и открытые вопросы сканирования M3.
 
@@ -42,3 +42,4 @@
 - [Восстановление сессии M3.3](archive/FILEHARBOR_SESSION_RECOVERY.md) — история экспериментов с MFT и точка остановки той сессии.
 - [Снимок архитектуры](archive/ARCHITECTURE_SNAPSHOT.md) — карта компонентов и аудит Git за декабрь 2026 года.
 - [Независимое ревью](archive/ASTRA_REVIEW.md) — замечания к инженерным решениям и интерфейсу раннего демо.
+- [Python edition archive](archive/PYTHON_VAULT.md) — исходники последней версии с WebView2, Standard и терминальным каталогом.
