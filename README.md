@@ -64,7 +64,5 @@ phases and peak working set. Pass `-BaselineExecutable` with the path to the
 earlier Rust executable to compare two builds in alternating order. It
 writes CSV, Markdown, and readiness events under `.cache/native-benchmarks/`.
 
-The [architecture](docs/architecture/ARCHITECTURE.md) and
-[roadmap](docs/planning/ROADMAP.md) describe the active application. The
-[Python edition archive](docs/archive/PYTHON_VAULT.md) contains recovery
-instructions for the terminal, catalog, and earlier desktop implementations.
+The previous Python desktop and terminal catalog are preserved in Git at
+commit `0c02a26`. Its README contains the original setup instructions.

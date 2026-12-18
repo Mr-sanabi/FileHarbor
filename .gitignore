@@ -1,12 +1,16 @@
-# Local learning notes
+# Local documentation, notes, and working references
+/docs/
+/img/
 .vibe-wise/
 .sensible-vibes/
 
 # Local Codex configuration, instructions, skills, and design tooling
 .codex/
 .agents/
+/AGENTS.md
 AGENTS.override.md
 .impeccable/
+/tools/setup-repository.ps1
 
 # Python environments and generated files
 __pycache__/
@@ -21,7 +25,6 @@ htmlcov/
 /.storage-test-*/
 /.demo-test-*/
 /.cache/
-/img/
 node_modules/
 frontend/dist/
 frontend/.svelte-check/
