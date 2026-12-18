@@ -21,6 +21,7 @@ htmlcov/
 /.storage-test-*/
 /.demo-test-*/
 /.cache/
+/img/
 node_modules/
 frontend/dist/
 frontend/.svelte-check/
