@@ -534,7 +534,9 @@ impl Volume {
         if allocation < 0 {
             return Err("File allocation is unavailable".into());
         }
-        let modified = u64::try_from(basic.modified).ok().and_then(super::timestamp);
+        let modified = u64::try_from(basic.modified)
+            .ok()
+            .and_then(super::timestamp);
         Ok((standard.logical as u64, allocation as u64, modified))
     }
 }

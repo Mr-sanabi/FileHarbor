@@ -32,6 +32,7 @@ pub enum Reader {
 #[derive(Debug)]
 pub struct Tree {
     pub nodes: Vec<Node>,
+    pub serial: u64,
     pub errors: usize,
     pub skipped: usize,
 }
@@ -52,10 +53,15 @@ pub struct Node {
     pub link: bool,
     pub skipped: bool,
     pub modified: Option<i64>,
+    pub reference: u64,
 }
 
 pub fn scan(path: &Path, reader: Reader, cancelled: &AtomicBool) -> Result<Tree> {
     scan_impl(path, reader, cancelled, None)
+}
+
+pub fn normalize_root(path: &Path) -> Result<PathBuf> {
+    local_path(path).map(|(_, path, _)| path)
 }
 
 #[derive(Default)]
@@ -322,12 +328,17 @@ impl Index {
     ) -> Result<(Tree, BuildState)> {
         let mut tree = Tree {
             nodes: Vec::new(),
+            serial,
             errors: 0,
             skipped: 0,
         };
         let mut state = BuildState::default();
         let mut root = Node::new(name, None, true, Some(0), Some(0));
-        root.modified = self.records.get(&selected).and_then(|record| record.modified);
+        root.reference = selected;
+        root.modified = self
+            .records
+            .get(&selected)
+            .and_then(|record| record.modified);
         state.add(&mut tree, root, false);
         let mut pending = vec![(0, selected)];
         let mut seen = HashSet::from([selected]);
@@ -465,6 +476,7 @@ impl Node {
             link: false,
             skipped: false,
             modified: None,
+            reference: 0,
         }
     }
 }
@@ -554,6 +566,7 @@ impl BuildState {
             }
         };
         let mut node = Node::new(name, Some(parent), record.directory, logical, allocated);
+        node.reference = reference;
         // A successfully measured WOF file has the same link flag as an ordinary entry.
         node.link = link && (!wof || skipped);
         node.skipped = skipped;
@@ -830,6 +843,7 @@ mod tests {
     fn test_tree() -> (Tree, BuildState) {
         let mut tree = Tree {
             nodes: Vec::new(),
+            serial: 0,
             errors: 0,
             skipped: 0,
         };

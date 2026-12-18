@@ -2,6 +2,8 @@
 
 mod benchmark;
 mod scan;
+mod search;
+mod shell;
 mod ui;
 
 use scan::{Node, Reader, Tree};
@@ -157,6 +159,18 @@ fn export(root: &Path, output: &Path, reader: Reader) -> Result<(), String> {
 }
 
 fn main() -> std::process::ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--shell-action")) {
+        return match shell::run_helper(&args.collect::<Vec<_>>()) {
+            Ok(changed) => {
+                std::process::ExitCode::from(if changed { shell::CHANGED_EXIT } else { 0 })
+            }
+            Err(error) => {
+                ui::show_error(&error);
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     let result = arguments().and_then(|options| {
         if let (Some(root), Some(output)) = (&options.root, &options.output) {
             return export(root, output, options.reader);

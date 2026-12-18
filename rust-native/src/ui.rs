@@ -1,9 +1,12 @@
 use crate::benchmark::Events;
 use crate::scan::{self, Reader, Tree};
+use crate::search::{self, Filter};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -12,6 +15,7 @@ use std::time::Instant;
 type Handle = isize;
 type WindowProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
 type BrowseProc = unsafe extern "system" fn(Handle, u32, isize, isize) -> i32;
+type SubclassProc = unsafe extern "system" fn(Handle, u32, usize, isize, usize, usize) -> isize;
 
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
@@ -34,7 +38,18 @@ const ID_STOP: usize = 103;
 const ID_PATH: usize = 104;
 const ID_TREE: usize = 105;
 const ID_STATUS: usize = 106;
+const ID_THEME: usize = 107;
+const ID_EXTENSION: usize = 108;
+const ID_FILTER: usize = 109;
+const ID_IMAGES: usize = 110;
+const ID_DUPLICATES: usize = 111;
+const ID_BACK: usize = 112;
+const ID_REVEAL: usize = 113;
 const TIMER: usize = 1;
+const SEARCH_TIMER: usize = 2;
+const DARK_SURFACE: u32 = 0x242424;
+const DARK_BACKGROUND: u32 = 0x1b1b1b;
+const DARK_TEXT: u32 = 0xf0f0f0;
 
 #[repr(C)]
 struct Point {
@@ -48,6 +63,16 @@ struct Rect {
     top: i32,
     right: i32,
     bottom: i32,
+}
+
+#[repr(C)]
+struct Paint {
+    dc: Handle,
+    erase: i32,
+    rect: Rect,
+    restore: i32,
+    update: i32,
+    reserved: [u8; 32],
 }
 
 #[repr(C)]
@@ -112,6 +137,9 @@ struct ListItem {
     state_mask: u32,
     text: *mut u16,
     text_capacity: i32,
+    image: i32,
+    param: isize,
+    indent: i32,
 }
 
 #[repr(C)]
@@ -132,9 +160,25 @@ struct ListActivate {
 }
 
 #[repr(C)]
-struct ListKey {
-    header: Notification,
-    key: u16,
+struct FileInfo {
+    icon: Handle,
+    index: i32,
+    attributes: u32,
+    name: [u16; 260],
+    kind: [u16; 80],
+}
+
+#[repr(C)]
+struct DrawItem {
+    kind: u32,
+    id: u32,
+    item: u32,
+    action: u32,
+    state: u32,
+    window: Handle,
+    dc: Handle,
+    area: Rect,
+    data: usize,
 }
 
 #[repr(C)]
@@ -154,11 +198,27 @@ unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn GetStdHandle(which: u32) -> Handle;
     fn AttachConsole(process: u32) -> i32;
+    fn LoadLibraryExW(filename: *const u16, file: Handle, flags: u32) -> Handle;
+    fn FreeLibrary(module: Handle) -> i32;
+    fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
+    fn CompareStringOrdinal(
+        left: *const u16,
+        left_len: i32,
+        right: *const u16,
+        right_len: i32,
+        ignore_case: i32,
+    ) -> i32;
 }
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn GetStockObject(index: i32) -> Handle;
+    fn CreateSolidBrush(color: u32) -> Handle;
+    fn DeleteObject(object: Handle) -> i32;
+    fn SetTextColor(dc: Handle, color: u32) -> u32;
+    fn SetBkColor(dc: Handle, color: u32) -> u32;
+    fn SetBkMode(dc: Handle, mode: i32) -> i32;
+    fn SelectObject(dc: Handle, object: Handle) -> Handle;
 }
 
 #[link(name = "user32")]
@@ -186,6 +246,17 @@ unsafe extern "system" {
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
     fn MoveWindow(window: Handle, x: i32, y: i32, width: i32, height: i32, repaint: i32) -> i32;
     fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
+    fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
+    fn GetKeyState(key: i32) -> i16;
+    fn InvalidateRect(window: Handle, rect: *const Rect, erase: i32) -> i32;
+    fn GetSysColor(index: i32) -> u32;
+    fn GetSysColorBrush(index: i32) -> Handle;
+    fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
+    fn FrameRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
+    fn BeginPaint(window: Handle, paint: *mut Paint) -> Handle;
+    fn EndPaint(window: Handle, paint: *const Paint) -> i32;
+    fn DrawFocusRect(dc: Handle, rect: *const Rect) -> i32;
+    fn DrawTextW(dc: Handle, text: *const u16, len: i32, rect: *mut Rect, format: u32) -> i32;
     fn SendMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
     fn SetWindowTextW(window: Handle, text: *const u16) -> i32;
     fn GetWindowTextLengthW(window: Handle) -> i32;
@@ -206,6 +277,9 @@ unsafe extern "system" {
 #[link(name = "comctl32")]
 unsafe extern "system" {
     fn InitCommonControlsEx(controls: *const CommonControls) -> i32;
+    fn SetWindowSubclass(window: Handle, callback: SubclassProc, id: usize, data: usize) -> i32;
+    fn RemoveWindowSubclass(window: Handle, callback: SubclassProc, id: usize) -> i32;
+    fn DefSubclassProc(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
 }
 
 #[link(name = "ole32")]
@@ -219,6 +293,13 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn SHBrowseForFolderW(info: *mut BrowseInfo) -> *mut c_void;
     fn SHGetPathFromIDListW(item: *const c_void, path: *mut u16) -> i32;
+    fn SHGetFileInfoW(
+        path: *const u16,
+        attributes: u32,
+        info: *mut FileInfo,
+        size: u32,
+        flags: u32,
+    ) -> Handle;
 }
 
 #[derive(Clone, Copy, Default)]
@@ -229,6 +310,13 @@ struct Controls {
     stop: Handle,
     list: Handle,
     status: Handle,
+    theme: Handle,
+    extension: Handle,
+    filter: Handle,
+    images: Handle,
+    duplicates: Handle,
+    back: Handle,
+    reveal: Handle,
 }
 
 struct Row {
@@ -239,12 +327,14 @@ struct Row {
 
 #[derive(Default)]
 struct View {
-    tree: Option<Tree>,
+    tree: Option<Arc<Tree>>,
+    root: PathBuf,
     rows: Vec<Row>,
+    sort: Option<(i32, bool)>,
 }
 
 impl View {
-    fn show(&mut self, tree: Tree) {
+    fn show(&mut self, tree: Tree, root: PathBuf) {
         self.rows.clear();
         if !tree.nodes.is_empty() {
             self.rows.push(Row {
@@ -253,7 +343,8 @@ impl View {
                 expanded: false,
             });
         }
-        self.tree = Some(tree);
+        self.tree = Some(Arc::new(tree));
+        self.root = root;
         self.expand(0);
     }
 
@@ -262,21 +353,62 @@ impl View {
             return false;
         };
         let Some(tree) = &self.tree else { return false };
-        let children = &tree.nodes[row.node].children;
-        if row.expanded || children.is_empty() {
+        let parent = row.node;
+        if row.expanded || tree.nodes[parent].children.is_empty() {
             return false;
         }
         row.expanded = true;
         let depth = row.depth + 1;
         self.rows.splice(
             index + 1..index + 1,
-            children.iter().map(|&node| Row {
-                node,
-                depth,
-                expanded: false,
-            }),
+            ordered_children(tree, parent, self.sort)
+                .iter()
+                .copied()
+                .map(|node| Row {
+                    node,
+                    depth,
+                    expanded: false,
+                }),
         );
         true
+    }
+
+    fn sort(&mut self, column: i32) {
+        let descending = match self.sort {
+            Some((prior, descending)) if prior == column => !descending,
+            _ => column != 0,
+        };
+        self.sort = Some((column, descending));
+        let Some(tree) = self.tree.as_ref() else {
+            return;
+        };
+        if self.rows.is_empty() {
+            return;
+        }
+        let expanded: HashSet<_> = self
+            .rows
+            .iter()
+            .filter(|row| row.expanded)
+            .map(|row| row.node)
+            .collect();
+        let mut pending = vec![(0, 0)];
+        self.rows.clear();
+        while let Some((node, depth)) = pending.pop() {
+            let is_expanded = expanded.contains(&node);
+            self.rows.push(Row {
+                node,
+                depth,
+                expanded: is_expanded,
+            });
+            if is_expanded {
+                pending.extend(
+                    ordered_children(tree, node, self.sort)
+                        .iter()
+                        .rev()
+                        .map(|&child| (child, depth + 1)),
+                );
+            }
+        }
     }
 
     fn collapse(&mut self, index: usize) -> bool {
@@ -331,16 +463,53 @@ impl View {
                 };
                 match (node.logical, parent.logical) {
                     (Some(size), Some(total)) if total != 0 => {
-                        format!("{:.1}%", 100.0 * size as f64 / total as f64)
+                        let prefix = if node.partial || parent.partial {
+                            "~"
+                        } else {
+                            ""
+                        };
+                        format!("{prefix}{:.1}%", 100.0 * size as f64 / total as f64)
                     }
                     _ => "—".to_owned(),
                 }
             }
+            4 => size_text(Some(node.files), node.partial),
+            5 => size_text(Some(node.folders), node.partial),
             _ => String::new(),
         }
         .encode_utf16()
         .collect()
     }
+}
+
+fn ordered_children(tree: &Tree, parent: usize, sort: Option<(i32, bool)>) -> Cow<'_, [usize]> {
+    let original = &tree.nodes[parent].children;
+    let Some((column, descending)) = sort else {
+        return Cow::Borrowed(original);
+    };
+    let mut children = original.clone();
+    children.sort_unstable_by(|&left, &right| {
+        let a = &tree.nodes[left];
+        let b = &tree.nodes[right];
+        let order = match column {
+            1 | 3 => a.logical.cmp(&b.logical),
+            2 => a.allocated.cmp(&b.allocated),
+            4 => a.files.cmp(&b.files),
+            5 => a.folders.cmp(&b.folders),
+            _ => unsafe {
+                CompareStringOrdinal(
+                    a.name.as_ptr(),
+                    a.name.len() as i32,
+                    b.name.as_ptr(),
+                    b.name.len() as i32,
+                    1,
+                )
+                .cmp(&2)
+            },
+        };
+        (if descending { order.reverse() } else { order }).then_with(|| left.cmp(&right))
+    });
+    Cow::Owned(children)
 }
 
 fn size_text(value: Option<u64>, partial: bool) -> String {
@@ -370,6 +539,42 @@ struct ScanJob {
     cancel: Arc<AtomicBool>,
     result: mpsc::Receiver<ScanResult>,
     started: Instant,
+    root: PathBuf,
+    last_tick: Cell<Option<u64>>,
+}
+
+enum SearchMode {
+    Extension(String),
+    Images,
+    Duplicates,
+}
+
+struct Results {
+    rows: Vec<usize>,
+    duplicates: Option<Vec<search::DuplicateGroup>>,
+    ends: Vec<usize>,
+    status: String,
+}
+
+impl Results {
+    fn count(&self) -> usize {
+        self.ends.last().copied().unwrap_or(self.rows.len())
+    }
+
+    fn row(&self, index: usize) -> Option<(usize, Option<usize>)> {
+        if let Some(groups) = &self.duplicates {
+            let group = self.ends.partition_point(|&end| end <= index);
+            let start = if group == 0 { 0 } else { self.ends[group - 1] };
+            return Some((*groups.get(group)?.files.get(index - start)?, Some(group)));
+        }
+        Some((*self.rows.get(index)?, None))
+    }
+}
+
+struct SearchJob {
+    result: mpsc::Receiver<Result<Results, String>>,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
 }
 
 struct App {
@@ -378,21 +583,83 @@ struct App {
     controls: Cell<Controls>,
     view: RefCell<View>,
     job: RefCell<Option<ScanJob>>,
+    search_job: RefCell<Option<SearchJob>>,
+    results: RefCell<Option<Results>>,
+    scan_status: RefCell<String>,
+    scan_generation: Cell<usize>,
+    tree_selection: Cell<usize>,
+    dark: Cell<bool>,
+    background: Handle,
+    surface: Handle,
+    button_pressed: Handle,
+    images_initialized: Cell<bool>,
+    icons: RefCell<HashMap<Option<Vec<u16>>, i32>>,
     reader: &'static str,
     initial_path: PathBuf,
     benchmark: Option<Events>,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        for brush in [self.background, self.surface, self.button_pressed] {
+            unsafe { DeleteObject(brush) };
+        }
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-fn path_wide(path: &std::path::Path) -> Vec<u16> {
+fn path_wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+unsafe fn window_text(window: Handle) -> Vec<u16> {
+    unsafe {
+        let mut buffer = vec![0; GetWindowTextLengthW(window) as usize + 1];
+        let size = GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32);
+        buffer.truncate(size as usize);
+        buffer
+    }
 }
 
 unsafe fn send(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize {
     unsafe { SendMessageW(window, message, wparam, lparam) }
+}
+
+unsafe fn apply_system_theme(window: Handle, list: Handle, header: Handle, dark: i32) {
+    unsafe {
+        let dwm = LoadLibraryExW(wide("dwmapi.dll").as_ptr(), 0, 0x800);
+        if dwm != 0 {
+            let proc = GetProcAddress(dwm, b"DwmSetWindowAttribute\0".as_ptr());
+            if !proc.is_null() {
+                let set_attribute: unsafe extern "system" fn(Handle, u32, *const i32, u32) -> i32 =
+                    std::mem::transmute(proc);
+                if set_attribute(window, 20, &dark, 4) < 0 {
+                    set_attribute(window, 19, &dark, 4);
+                }
+            }
+            FreeLibrary(dwm);
+        }
+        let themes = LoadLibraryExW(wide("uxtheme.dll").as_ptr(), 0, 0x800);
+        if themes != 0 {
+            let proc = GetProcAddress(themes, b"SetWindowTheme\0".as_ptr());
+            if !proc.is_null() {
+                let set_theme: unsafe extern "system" fn(Handle, *const u16, *const u16) -> i32 =
+                    std::mem::transmute(proc);
+                let theme = wide("DarkMode_Explorer");
+                let theme = if dark != 0 {
+                    theme.as_ptr()
+                } else {
+                    ptr::null()
+                };
+                set_theme(list, theme, ptr::null());
+                set_theme(header, theme, ptr::null());
+            }
+            FreeLibrary(themes);
+        }
+    }
 }
 
 impl App {
@@ -428,13 +695,26 @@ impl App {
         unsafe {
             let controls = Controls {
                 edit: self.control("Edit", "", WS_TABSTOP | 0x0080, WS_EX_CLIENTEDGE, ID_PATH),
-                browse: self.control("Button", "Browse…", WS_TABSTOP, 0, ID_BROWSE),
-                scan: self.control("Button", "Scan / Refresh", WS_TABSTOP, 0, ID_SCAN),
-                stop: self.control("Button", "Stop", WS_TABSTOP, 0, ID_STOP),
+                browse: self.button("Browse…", ID_BROWSE),
+                scan: self.button("Scan / Refresh", ID_SCAN),
+                stop: self.button("Stop", ID_STOP),
+                theme: self.button("Light theme", ID_THEME),
+                extension: self.control(
+                    "Edit",
+                    "",
+                    WS_TABSTOP | 0x0080,
+                    WS_EX_CLIENTEDGE,
+                    ID_EXTENSION,
+                ),
+                filter: self.button("Find extension", ID_FILTER),
+                images: self.button("Images", ID_IMAGES),
+                duplicates: self.button("Duplicates", ID_DUPLICATES),
+                back: self.button("Tree", ID_BACK),
+                reveal: self.button("Show in Explorer", ID_REVEAL),
                 list: self.control(
                     "SysListView32",
-                    "",
-                    WS_TABSTOP | 0x100d,
+                    "File tree and search results",
+                    WS_TABSTOP | 0x104d, // LVS_OWNERDATA | LVS_SHAREIMAGELISTS | report + single selection
                     WS_EX_CLIENTEDGE,
                     ID_TREE,
                 ),
@@ -447,6 +727,13 @@ impl App {
                 controls.stop,
                 controls.list,
                 controls.status,
+                controls.theme,
+                controls.extension,
+                controls.filter,
+                controls.images,
+                controls.duplicates,
+                controls.back,
+                controls.reveal,
             ]
             .contains(&0)
             {
@@ -454,13 +741,22 @@ impl App {
             }
             self.controls.set(controls);
             SetWindowTextW(controls.edit, path_wide(&self.initial_path).as_ptr());
+            send(
+                controls.extension,
+                0x1501,
+                1,
+                wide("Extension (e.g. jpg)").as_ptr() as isize,
+            );
             EnableWindow(controls.stop, 0);
+            send(controls.list, 0x2005, 1, 0);
             send(controls.list, LVM_FIRST + 54, 0, 0x10020);
             for (index, (heading, width)) in [
                 ("Name", 400),
                 ("Logical bytes", 140),
                 ("Allocated bytes", 140),
                 ("% of parent", 100),
+                ("Files", 80),
+                ("Folders", 80),
             ]
             .into_iter()
             .enumerate()
@@ -484,10 +780,20 @@ impl App {
                     return false;
                 }
             }
+            let header = send(controls.list, LVM_FIRST + 31, 0, 0);
+            if header != 0 {
+                SetWindowSubclass(header, header_proc, 1, self as *const App as usize);
+            }
+            self.apply_theme();
+            self.update_actions();
             self.status(&format!("Ready · {}", self.reader_label()));
             self.layout();
             true
         }
+    }
+
+    unsafe fn button(&self, title: &str, id: usize) -> Handle {
+        unsafe { self.control("Button", title, WS_TABSTOP | 0x000b, 0, id) }
     }
 
     unsafe fn layout(&self) {
@@ -501,16 +807,32 @@ impl App {
             GetClientRect(window, &mut size);
             let width = size.right;
             let height = size.bottom;
-            MoveWindow(controls.edit, 10, 11, (width - 264).max(0), 26, 1);
-            MoveWindow(controls.browse, (width - 248).max(0), 10, 76, 28, 1);
-            MoveWindow(controls.scan, (width - 166).max(0), 10, 98, 28, 1);
-            MoveWindow(controls.stop, (width - 62).max(0), 10, 52, 28, 1);
+            let numeric_width = match self.results.borrow().as_ref() {
+                Some(r) if r.duplicates.is_some() => 547,
+                Some(_) => 280,
+                None => 540,
+            };
+            MoveWindow(controls.edit, 10, 11, (width - 374).max(80), 26, 1);
+            MoveWindow(controls.browse, (width - 358).max(96), 10, 76, 28, 1);
+            MoveWindow(controls.scan, (width - 276).max(178), 10, 98, 28, 1);
+            MoveWindow(controls.stop, (width - 172).max(282), 10, 52, 28, 1);
+            MoveWindow(controls.theme, (width - 114).max(340), 10, 104, 28, 1);
+            for (control, x, w) in [
+                (controls.extension, 10, 140),
+                (controls.filter, 156, 106),
+                (controls.images, 268, 74),
+                (controls.duplicates, 348, 90),
+                (controls.back, 444, 62),
+                (controls.reveal, 512, 122),
+            ] {
+                MoveWindow(control, x, 44, w, 26, 1);
+            }
             MoveWindow(
                 controls.list,
                 10,
-                46,
+                78,
                 (width - 20).max(0),
-                (height - 77).max(0),
+                (height - 109).max(0),
                 1,
             );
             MoveWindow(
@@ -525,7 +847,7 @@ impl App {
                 controls.list,
                 LVM_FIRST + 30,
                 0,
-                (width - 414).max(160) as isize,
+                (width - numeric_width - 24).max(160) as isize,
             );
         }
     }
@@ -538,6 +860,100 @@ impl App {
         }
     }
 
+    unsafe fn apply_theme(&self) {
+        unsafe {
+            let controls = self.controls.get();
+            let dark = i32::from(self.dark.get());
+            let window = self.window.get();
+            let header = send(controls.list, LVM_FIRST + 31, 0, 0);
+            apply_system_theme(window, controls.list, header, dark);
+            let surface = if dark != 0 {
+                DARK_SURFACE
+            } else {
+                GetSysColor(5)
+            };
+            let text = if dark != 0 { DARK_TEXT } else { GetSysColor(8) };
+            send(controls.list, LVM_FIRST + 1, 0, surface as isize);
+            send(controls.list, LVM_FIRST + 36, 0, text as isize);
+            send(controls.list, LVM_FIRST + 38, 0, surface as isize);
+            SetWindowTextW(
+                controls.theme,
+                wide(if dark != 0 {
+                    "Light theme"
+                } else {
+                    "Dark theme"
+                })
+                .as_ptr(),
+            );
+            for control in [
+                window,
+                header,
+                controls.edit,
+                controls.extension,
+                controls.list,
+                controls.status,
+                controls.browse,
+                controls.scan,
+                controls.stop,
+                controls.theme,
+                controls.filter,
+                controls.images,
+                controls.duplicates,
+                controls.back,
+                controls.reveal,
+            ] {
+                InvalidateRect(control, ptr::null(), 1);
+            }
+        }
+    }
+
+    unsafe fn draw_button(&self, item: &mut DrawItem) {
+        unsafe {
+            let disabled = item.state & 4 != 0;
+            let pressed = item.state & 1 != 0;
+            let (brush, color) = if self.dark.get() {
+                (
+                    if pressed {
+                        self.button_pressed
+                    } else {
+                        self.surface
+                    },
+                    if disabled { 0x888888 } else { DARK_TEXT },
+                )
+            } else {
+                (
+                    GetSysColorBrush(if pressed { 20 } else { 15 }),
+                    GetSysColor(if disabled { 17 } else { 18 }),
+                )
+            };
+            FillRect(item.dc, &item.area, brush);
+            FrameRect(
+                item.dc,
+                &item.area,
+                if self.dark.get() {
+                    self.button_pressed
+                } else {
+                    GetSysColorBrush(16)
+                },
+            );
+            SetBkMode(item.dc, 1);
+            SetTextColor(item.dc, color);
+            let label = window_text(item.window);
+            let font = SelectObject(item.dc, GetStockObject(17));
+            DrawTextW(
+                item.dc,
+                label.as_ptr(),
+                label.len() as i32,
+                &mut item.area,
+                0x25,
+            );
+            SelectObject(item.dc, font);
+            if item.state & 16 != 0 && item.state & 0x200 == 0 {
+                DrawFocusRect(item.dc, &item.area);
+            }
+        }
+    }
+
     unsafe fn status(&self, message: &str) {
         unsafe {
             SetWindowTextW(self.controls.get().status, wide(message).as_ptr());
@@ -546,10 +962,9 @@ impl App {
 
     unsafe fn path(&self) -> PathBuf {
         unsafe {
-            let edit = self.controls.get().edit;
-            let mut buffer = vec![0; GetWindowTextLengthW(edit) as usize + 1];
-            let size = GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32);
-            PathBuf::from(std::ffi::OsString::from_wide(&buffer[..size as usize]))
+            PathBuf::from(std::ffi::OsString::from_wide(&window_text(
+                self.controls.get().edit,
+            )))
         }
     }
 
@@ -564,7 +979,7 @@ impl App {
                 root: ptr::null(),
                 display_name: name.as_mut_ptr(),
                 title: title.as_ptr(),
-                flags: 0x51,
+                flags: 0x251, // Include BIF_NONEWFOLDERBUTTON for the elevated read-only window.
                 callback: Some(browse_callback),
                 data: current.as_ptr() as isize,
                 image: 0,
@@ -585,7 +1000,7 @@ impl App {
 
     unsafe fn start(&self) {
         unsafe {
-            if self.job.borrow().is_some() {
+            if self.job.borrow().is_some() || self.search_job.borrow().is_some() {
                 return;
             }
             let root = self.path();
@@ -605,6 +1020,15 @@ impl App {
                     return;
                 }
             }
+            let root = match scan::normalize_root(&root) {
+                Ok(root) => root,
+                Err(error) => {
+                    let error = crate::explain_scan_error(error);
+                    self.status(&error);
+                    self.finish_benchmark(Err(&error));
+                    return;
+                }
+            };
             let cancel = Arc::new(AtomicBool::new(false));
             let worker_cancel = Arc::clone(&cancel);
             let (send_result, result) = mpsc::channel();
@@ -615,23 +1039,29 @@ impl App {
             }
             let benchmark = self.benchmark.clone();
             let reader_name = self.reader;
+            let worker_root = root.clone();
             let worker = std::thread::Builder::new()
                 .name("FileHarbor MFT".into())
                 .spawn(move || {
-                    let start = Instant::now();
+                    let worker_started = Instant::now();
                     let tree = match benchmark {
-                        Some(events) => scan::scan_measured(&root, reader, &worker_cancel)
+                        Some(events) => scan::scan_measured(&worker_root, reader, &worker_cancel)
                             .and_then(|(tree, stages)| {
                                 events
-                                    .model_ready(&tree, reader_name, stages, start.elapsed())
+                                    .model_ready(
+                                        &tree,
+                                        reader_name,
+                                        stages,
+                                        worker_started.elapsed(),
+                                    )
                                     .map_err(|error| error.to_string())?;
                                 Ok(tree)
                             }),
-                        None => scan::scan(&root, reader, &worker_cancel),
+                        None => scan::scan(&worker_root, reader, &worker_cancel),
                     };
                     let _ = send_result.send(ScanResult {
                         tree,
-                        seconds: start.elapsed().as_secs_f64(),
+                        seconds: started.elapsed().as_secs_f64(),
                     });
                 });
             if let Err(error) = worker {
@@ -644,15 +1074,22 @@ impl App {
                 cancel,
                 result,
                 started,
+                root,
+                last_tick: Cell::new(Some(0)),
             }));
+            self.scan_generation
+                .set(self.scan_generation.get().wrapping_add(1));
             let controls = self.controls.get();
             self.view.replace(View::default());
+            self.results.replace(None);
+            self.update_columns();
             self.update_rows();
-            self.status(&format!("Scanning · {}", self.reader_label()));
+            self.status(&format!("{} · Scanning · 0.0 s", self.reader_label()));
             EnableWindow(controls.scan, 0);
             EnableWindow(controls.edit, 0);
             EnableWindow(controls.browse, 0);
             EnableWindow(controls.stop, 1);
+            self.update_actions();
             SetFocus(controls.stop);
         }
     }
@@ -660,28 +1097,47 @@ impl App {
     unsafe fn stop(&self) {
         if let Some(job) = self.job.borrow().as_ref() {
             job.cancel.store(true, Ordering::Relaxed);
-            unsafe {
-                self.status(&format!("Stopping · {}", self.reader_label()));
-                EnableWindow(self.controls.get().stop, 0);
-            }
+            job.last_tick.set(None);
         }
+        if let Some(job) = self.search_job.borrow().as_ref() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        unsafe { EnableWindow(self.controls.get().stop, 0) };
     }
 
     unsafe fn poll(&self) {
-        let (result, cancelled, started) = {
+        let (result, cancelled) = {
             let job = self.job.borrow();
             let Some(job) = job.as_ref() else { return };
             let result = match job.result.try_recv() {
                 Ok(result) => result,
-                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Empty) => {
+                    let elapsed = job.started.elapsed().as_secs_f64();
+                    let tick = Some((elapsed * 10.0) as u64);
+                    if job.last_tick.replace(tick) != tick {
+                        let phase = if job.cancel.load(Ordering::Relaxed) {
+                            "Stopping"
+                        } else {
+                            "Scanning"
+                        };
+                        unsafe {
+                            self.status(&format!(
+                                "{} · {phase} · {:.1} s",
+                                self.reader_label(),
+                                elapsed
+                            ))
+                        };
+                    }
+                    return;
+                }
                 Err(mpsc::TryRecvError::Disconnected) => ScanResult {
                     tree: Err("Scan worker exited unexpectedly.".into()),
-                    seconds: 0.0,
+                    seconds: job.started.elapsed().as_secs_f64(),
                 },
             };
-            (result, job.cancel.load(Ordering::Relaxed), job.started)
+            (result, job.cancel.load(Ordering::Relaxed))
         };
-        self.job.replace(None);
+        let job = self.job.replace(None).expect("active scan");
         let controls = self.controls.get();
         unsafe {
             KillTimer(self.window.get(), TIMER);
@@ -698,14 +1154,18 @@ impl App {
             }
             match result.tree {
                 Ok(tree) => {
-                    let (count, errors, skipped) = (tree.nodes.len(), tree.errors, tree.skipped);
-                    self.view.borrow_mut().show(tree);
+                    let (files, folders) = tree
+                        .nodes
+                        .first()
+                        .map_or((0, 0), |node| (node.files, node.folders));
+                    let (errors, skipped) = (tree.errors, tree.skipped);
+                    self.view.borrow_mut().show(tree, job.root);
                     self.update_rows();
                     self.select_row(0);
-                    self.status(&format!(
-                        "{summary} · tree ready {:.3} s · {count} nodes · {errors} errors · {skipped} skipped",
-                        started.elapsed().as_secs_f64(),
-                    ));
+                    let status = format!("{summary} · {files} files · {folders} folders · {errors} errors · {skipped} skipped");
+                    self.status(&status);
+                    self.scan_status.replace(status);
+                    self.update_actions();
                     SetFocus(controls.list);
                     if self.benchmark.is_some() {
                         UpdateWindow(controls.list);
@@ -735,10 +1195,329 @@ impl App {
         }
     }
 
+    fn row_count(&self) -> usize {
+        self.results
+            .borrow()
+            .as_ref()
+            .map_or_else(|| self.view.borrow().rows.len(), Results::count)
+    }
+
+    fn node_id(&self, index: usize) -> Option<usize> {
+        if let Some(results) = self.results.borrow().as_ref() {
+            return results.row(index).map(|row| row.0);
+        }
+        self.view.borrow().rows.get(index).map(|row| row.node)
+    }
+
+    fn text(&self, index: usize, column: i32) -> Vec<u16> {
+        let view = self.view.borrow();
+        let results = self.results.borrow();
+        let Some(results) = results.as_ref() else {
+            return view.text(index, column);
+        };
+        let (Some((id, group)), Some(tree)) = (results.row(index), view.tree.as_ref()) else {
+            return Vec::new();
+        };
+        let node = &tree.nodes[id];
+        match column {
+            0 => {
+                return scan::node_path(&view.root, &tree.nodes, id)
+                    .as_os_str()
+                    .encode_wide()
+                    .collect()
+            }
+            1 => group
+                .and_then(|n| results.duplicates.as_ref()?.get(n))
+                .map_or_else(
+                    || size_text(node.logical, node.partial),
+                    |g| size_text(Some(g.size), false),
+                ),
+            2 => size_text(node.allocated, node.allocated_partial),
+            3 => group.map(|n| (n + 1).to_string()).unwrap_or_default(),
+            4 => group
+                .and_then(|n| results.duplicates.as_ref()?.get(n))
+                .map(|g| g.copies.to_string())
+                .unwrap_or_default(),
+            5 => group
+                .and_then(|n| results.duplicates.as_ref()?.get(n))
+                .map(|g| size_text(g.allocated, g.allocated_partial))
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+        .encode_utf16()
+        .collect()
+    }
+
+    unsafe fn selected(&self) -> Option<usize> {
+        let index = unsafe { send(self.controls.get().list, LVM_FIRST + 12, usize::MAX, 2) };
+        usize::try_from(index).ok()
+    }
+
+    unsafe fn update_actions(&self) {
+        unsafe {
+            let controls = self.controls.get();
+            let busy = self.job.borrow().is_some() || self.search_job.borrow().is_some();
+            let in_tree = self.results.borrow().is_none();
+            let has_selection = self
+                .selected()
+                .and_then(|index| self.node_id(index))
+                .is_some();
+            let can_search = !busy && in_tree && self.view.borrow().tree.is_some();
+            for control in [
+                controls.extension,
+                controls.filter,
+                controls.images,
+                controls.duplicates,
+            ] {
+                EnableWindow(control, i32::from(can_search));
+            }
+            EnableWindow(controls.back, i32::from(!busy && !in_tree));
+            EnableWindow(controls.reveal, i32::from(has_selection));
+        }
+    }
+
+    unsafe fn update_columns(&self) {
+        unsafe {
+            let list = self.controls.get().list;
+            let results = self.results.borrow();
+            let headings = match results.as_ref() {
+                Some(r) if r.duplicates.is_some() => [
+                    ("Path", 0),
+                    ("Logical bytes", 140),
+                    ("Allocated bytes", 140),
+                    ("Group", 70),
+                    ("Copies", 72),
+                    ("Group allocated", 125),
+                ],
+                Some(_) => [
+                    ("Path", 0),
+                    ("Logical bytes", 140),
+                    ("Allocated bytes", 140),
+                    ("", 0),
+                    ("", 0),
+                    ("", 0),
+                ],
+                None => [
+                    ("Name", 0),
+                    ("Logical bytes", 140),
+                    ("Allocated bytes", 140),
+                    ("% of parent", 100),
+                    ("Files", 80),
+                    ("Folders", 80),
+                ],
+            };
+            let sort = if results.is_none() {
+                self.view.borrow().sort
+            } else {
+                None
+            };
+            for (index, (heading, width)) in headings.into_iter().enumerate() {
+                let title = match sort {
+                    Some((column, descending)) if index as i32 == column => {
+                        wide(&format!("{heading} {}", if descending { "▼" } else { "▲" }))
+                    }
+                    _ => wide(heading),
+                };
+                let column = ListColumn {
+                    mask: if index == 0 { 4 } else { 6 },
+                    format: 0,
+                    width,
+                    text: title.as_ptr(),
+                    text_capacity: 0,
+                    subitem: 0,
+                };
+                send(
+                    list,
+                    LVM_FIRST + 96,
+                    index,
+                    &column as *const ListColumn as isize,
+                );
+            }
+            drop(results);
+            self.layout();
+        }
+    }
+
+    unsafe fn search(&self, mode: SearchMode) {
+        unsafe {
+            if self.job.borrow().is_some()
+                || self.search_job.borrow().is_some()
+                || self.results.borrow().is_some()
+            {
+                return;
+            }
+            let index = self.selected().unwrap_or(0);
+            let (tree, root, folder) = {
+                let view = self.view.borrow();
+                let Some(tree) = view.tree.as_ref() else {
+                    return;
+                };
+                let id = view.rows.get(index).map_or(0, |row| row.node);
+                let node = &tree.nodes[id];
+                (
+                    Arc::clone(tree),
+                    view.root.clone(),
+                    if node.directory {
+                        id
+                    } else {
+                        node.parent.unwrap_or(0)
+                    },
+                )
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = Arc::clone(&cancel);
+            let (send_result, result) = mpsc::channel();
+            let started = Instant::now();
+            if SetTimer(self.window.get(), SEARCH_TIMER, 80, 0) == 0 {
+                self.status("Could not start the search timer.");
+                return;
+            }
+            let worker = std::thread::Builder::new()
+                .name("FileHarbor search".into())
+                .spawn(move || {
+                    let result = match mode {
+                        SearchMode::Duplicates => {
+                            search::find_duplicates(&tree, &root, folder, &worker_cancel).map(
+                                |(groups, skipped)| {
+                                    let mut total = 0;
+                                    let ends = groups
+                                        .iter()
+                                        .map(|group| {
+                                            total += group.files.len();
+                                            total
+                                        })
+                                        .collect();
+                                    let status = format!(
+                                        "{} duplicate groups · {total} files · {skipped} skipped",
+                                        groups.len()
+                                    );
+                                    Results {
+                                        rows: Vec::new(),
+                                        duplicates: Some(groups),
+                                        ends,
+                                        status,
+                                    }
+                                },
+                            )
+                        }
+                        mode => {
+                            let filter = match &mode {
+                                SearchMode::Extension(extension) => Filter::Extension(extension),
+                                _ => Filter::Images,
+                            };
+                            search::filter(&tree, folder, filter, &worker_cancel).map(|rows| {
+                                let status = format!("{} matching files", rows.len());
+                                Results {
+                                    rows,
+                                    duplicates: None,
+                                    ends: Vec::new(),
+                                    status,
+                                }
+                            })
+                        }
+                    };
+                    let _ = send_result.send(result);
+                });
+            if let Err(error) = worker {
+                KillTimer(self.window.get(), SEARCH_TIMER);
+                self.status(&format!("Could not start search: {error}"));
+                return;
+            }
+            self.tree_selection.set(index);
+            self.search_job.replace(Some(SearchJob {
+                result,
+                cancel,
+                started,
+            }));
+            let controls = self.controls.get();
+            EnableWindow(controls.scan, 0);
+            EnableWindow(controls.stop, 1);
+            SetFocus(controls.stop);
+            self.update_actions();
+            self.status("Searching the selected folder · 0.0 s");
+        }
+    }
+
+    unsafe fn poll_search(&self) {
+        unsafe {
+            let (received, cancelled, elapsed) = {
+                let job = self.search_job.borrow();
+                let Some(job) = job.as_ref() else { return };
+                let cancelled = job.cancel.load(Ordering::Relaxed);
+                let elapsed = job.started.elapsed().as_secs_f64();
+                let received = match job.result.try_recv() {
+                    Ok(result) => result,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        let phase = if cancelled {
+                            "Stopping search"
+                        } else {
+                            "Searching the selected folder"
+                        };
+                        self.status(&format!("{phase} · {elapsed:.1} s"));
+                        return;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Err("Search worker exited unexpectedly.".into())
+                    }
+                };
+                (received, cancelled, elapsed)
+            };
+            self.search_job.replace(None);
+            KillTimer(self.window.get(), SEARCH_TIMER);
+            let controls = self.controls.get();
+            EnableWindow(controls.scan, 1);
+            EnableWindow(controls.stop, 0);
+            if cancelled {
+                self.status("Search stopped.");
+            } else {
+                match received {
+                    Ok(results) => {
+                        self.status(&format!("{} · {elapsed:.1} s", results.status));
+                        self.results.replace(Some(results));
+                        self.update_columns();
+                        self.update_rows();
+                        self.select_row(0);
+                    }
+                    Err(error) => self.status(&error),
+                }
+            }
+            self.update_actions();
+            SetFocus(controls.list);
+        }
+    }
+
+    unsafe fn back_to_tree(&self) {
+        unsafe {
+            if self.results.replace(None).is_none() {
+                return;
+            }
+            self.update_columns();
+            self.update_rows();
+            self.select_row(self.tree_selection.get());
+            self.update_actions();
+            self.status(&self.scan_status.borrow());
+            SetFocus(self.controls.get().list);
+        }
+    }
+
     unsafe fn update_rows(&self) {
-        let count = self.view.borrow().rows.len();
+        let count = self.row_count();
         let list = self.controls.get().list;
         unsafe {
+            if count > 0 && !self.images_initialized.replace(true) {
+                let mut info: FileInfo = std::mem::zeroed();
+                let images = SHGetFileInfoW(
+                    wide("folder").as_ptr(),
+                    0x10,
+                    &mut info,
+                    size_of::<FileInfo>() as u32,
+                    0x4011,
+                );
+                if images != 0 {
+                    self.icons.borrow_mut().insert(None, info.index);
+                    send(list, LVM_FIRST + 3, 1, images);
+                }
+            }
             send(list, LVM_FIRST + 47, count, 2);
             if count > 0 {
                 send(list, LVM_FIRST + 21, 0, count as isize - 1);
@@ -747,10 +1526,10 @@ impl App {
     }
 
     unsafe fn select_row(&self, index: usize) {
-        if index >= self.view.borrow().rows.len() {
+        if index >= self.row_count() {
             return;
         }
-        let item = ListItem {
+        let mut item = ListItem {
             mask: 8,
             item: index as i32,
             subitem: 0,
@@ -758,9 +1537,20 @@ impl App {
             state_mask: 3,
             text: ptr::null_mut(),
             text_capacity: 0,
+            image: 0,
+            param: 0,
+            indent: 0,
         };
         let list = self.controls.get().list;
         unsafe {
+            item.state = 0;
+            send(
+                list,
+                LVM_FIRST + 43,
+                usize::MAX,
+                &item as *const ListItem as isize,
+            );
+            item.state = 3;
             send(
                 list,
                 LVM_FIRST + 43,
@@ -771,7 +1561,7 @@ impl App {
         }
     }
 
-    unsafe fn toggle(&self, index: usize) {
+    unsafe fn toggle(&self, index: usize) -> bool {
         let changed = {
             let mut view = self.view.borrow_mut();
             view.collapse(index) || view.expand(index)
@@ -782,21 +1572,17 @@ impl App {
                 self.select_row(index);
             }
         }
+        changed
     }
 
     unsafe fn tree_key(&self, key: u16) {
         unsafe {
-            if !matches!(key, 0x0d | 0x25 | 0x27) {
-                return;
-            }
-            let list = self.controls.get().list;
-            let index = send(list, LVM_FIRST + 12, usize::MAX, 1);
-            if index < 0 {
-                return;
-            }
-            let index = index as usize;
+            let Some(index) = self.selected() else { return };
             if key == 0x0d {
-                self.toggle(index);
+                self.activate(index);
+                return;
+            }
+            if self.results.borrow().is_some() {
                 return;
             }
             let next = {
@@ -828,6 +1614,147 @@ impl App {
         }
     }
 
+    unsafe fn activate(&self, index: usize) {
+        unsafe {
+            let in_tree = self.results.borrow().is_none();
+            if !in_tree || !self.toggle(index) {
+                self.shell_action(index, None, false);
+            }
+        }
+    }
+
+    unsafe fn shell_action(&self, index: usize, context: Option<Point>, reveal: bool) {
+        unsafe {
+            let Some(id) = self.node_id(index) else {
+                return;
+            };
+            let (path, snapshot) = {
+                let view = self.view.borrow();
+                let Some(tree) = view.tree.as_ref() else {
+                    return;
+                };
+                (
+                    scan::node_path(&view.root, &tree.nodes, id),
+                    (tree.serial, tree.nodes[id].reference),
+                )
+            };
+            let window = self.window.get();
+            let result = if let Some(mut point) = context {
+                if ClientToScreen(self.controls.get().list, &mut point) == 0 {
+                    return;
+                }
+                crate::shell::context_menu(
+                    window,
+                    &path,
+                    point.x,
+                    point.y,
+                    snapshot,
+                    self.scan_generation.get(),
+                )
+            } else if reveal {
+                crate::shell::reveal(window, &path, snapshot)
+            } else {
+                crate::shell::open(window, &path, snapshot)
+            };
+            if let Err(error) = result {
+                MessageBoxW(
+                    window,
+                    wide(&error).as_ptr(),
+                    wide("FileHarbor").as_ptr(),
+                    0x10,
+                );
+            }
+        }
+    }
+
+    unsafe fn keyboard_menu(&self) {
+        unsafe {
+            let Some(index) = self.selected() else { return };
+            let mut rect = Rect {
+                left: 2,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let list = self.controls.get().list;
+            send(list, LVM_FIRST + 19, index, 0);
+            if send(list, LVM_FIRST + 14, index, &mut rect as *mut Rect as isize) != 0 {
+                let mut client = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                GetClientRect(list, &mut client);
+                let x = rect.left.max(client.left)
+                    + (rect.right.min(client.right) - rect.left.max(client.left)).max(0) / 2;
+                self.shell_action(
+                    index,
+                    Some(Point {
+                        x,
+                        y: (rect.top + rect.bottom) / 2,
+                    }),
+                    false,
+                );
+            }
+        }
+    }
+
+    fn icon(&self, id: usize) -> i32 {
+        let view = self.view.borrow();
+        let Some(tree) = view.tree.as_ref() else {
+            return -1;
+        };
+        let node = &tree.nodes[id];
+        let key = if node.directory {
+            None
+        } else {
+            let extension = node
+                .name
+                .iter()
+                .rposition(|&unit| unit == b'.' as u16)
+                .filter(|&start| start > 0)
+                .map_or(&[][..], |start| &node.name[start..]);
+            Some(
+                extension
+                    .iter()
+                    .map(|&unit| {
+                        if (b'A' as u16..=b'Z' as u16).contains(&unit) {
+                            unit + 32
+                        } else {
+                            unit
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut icons = self.icons.borrow_mut();
+        *icons.entry(key.clone()).or_insert_with(|| unsafe {
+            let mut sample = wide(if node.directory { "folder" } else { "file" });
+            let attributes = if let Some(extension) = key {
+                sample.pop();
+                sample.extend(extension);
+                sample.push(0);
+                0x80
+            } else {
+                0x10
+            };
+            let mut info: FileInfo = std::mem::zeroed();
+            if SHGetFileInfoW(
+                sample.as_ptr(),
+                attributes,
+                &mut info,
+                size_of::<FileInfo>() as u32,
+                0x4011,
+            ) != 0
+            {
+                info.index
+            } else {
+                -1
+            }
+        })
+    }
+
     unsafe fn notify(&self, data: isize) {
         unsafe {
             let notification = &*(data as *const Notification);
@@ -843,7 +1770,7 @@ impl App {
                         && !item.text.is_null()
                         && item.text_capacity > 0
                     {
-                        let text = self.view.borrow().text(item.item as usize, item.subitem);
+                        let text = self.text(item.item as usize, item.subitem);
                         let output =
                             std::slice::from_raw_parts_mut(item.text, item.text_capacity as usize);
                         let mut len = 0;
@@ -853,14 +1780,50 @@ impl App {
                         }
                         output[len] = 0;
                     }
+                    if item.mask & 2 != 0 && item.item >= 0 {
+                        item.image = self
+                            .node_id(item.item as usize)
+                            .map_or(-1, |id| self.icon(id));
+                    }
                 }
                 -3 => {
                     let activate = &*(data as *const ListActivate);
                     if activate.item >= 0 {
-                        self.toggle(activate.item as usize);
+                        self.activate(activate.item as usize);
                     }
                 }
-                -155 => self.tree_key((*(data as *const ListKey)).key),
+                -5 => {
+                    let clicked = &*(data as *const ListActivate);
+                    if clicked.item >= 0 {
+                        self.shell_action(
+                            clicked.item as usize,
+                            Some(Point {
+                                x: clicked.point.x,
+                                y: clicked.point.y,
+                            }),
+                            false,
+                        );
+                    }
+                }
+                -108 => {
+                    let clicked = &*(data as *const ListActivate);
+                    if (0..=5).contains(&clicked.subitem) && self.results.borrow().is_none() {
+                        let selected_id = self.selected().and_then(|index| self.node_id(index));
+                        self.view.borrow_mut().sort(clicked.subitem);
+                        self.update_columns();
+                        self.update_rows();
+                        let index = self
+                            .view
+                            .borrow()
+                            .rows
+                            .iter()
+                            .position(|row| Some(row.node) == selected_id);
+                        if let Some(index) = index {
+                            self.select_row(index);
+                        }
+                    }
+                }
+                -101 | -115 => self.update_actions(),
                 _ => {}
             }
         }
@@ -881,6 +1844,97 @@ unsafe extern "system" fn browse_callback(
     0
 }
 
+unsafe fn paint_header(app: &App, header: Handle, dc: Handle) {
+    unsafe {
+        let mut bounds: Rect = std::mem::zeroed();
+        GetClientRect(header, &mut bounds);
+        FillRect(dc, &bounds, app.surface);
+        SetBkMode(dc, 1);
+        SetTextColor(dc, DARK_TEXT);
+        let font = SelectObject(dc, GetStockObject(17));
+        let list = app.controls.get().list;
+        for index in 0..6 {
+            let mut rect: Rect = std::mem::zeroed();
+            if send(header, 0x1207, index, &mut rect as *mut Rect as isize) == 0
+                || rect.right - rect.left < 4
+            {
+                continue;
+            }
+            let mut text = [0_u16; 64];
+            let mut column = ListColumn {
+                mask: 4,
+                format: 0,
+                width: 0,
+                text: text.as_mut_ptr(),
+                text_capacity: text.len() as i32,
+                subitem: 0,
+            };
+            if send(
+                list,
+                LVM_FIRST + 95,
+                index,
+                &mut column as *mut ListColumn as isize,
+            ) != 0
+            {
+                let edge = Rect {
+                    left: rect.right - 1,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                };
+                FillRect(dc, &edge, app.button_pressed);
+                rect.left += 6;
+                rect.right -= 6;
+                DrawTextW(
+                    dc,
+                    text.as_ptr(),
+                    -1,
+                    &mut rect,
+                    0x8024 | if index == 0 { 0 } else { 2 },
+                );
+            }
+        }
+        bounds.top = bounds.bottom - 1;
+        FillRect(dc, &bounds, app.button_pressed);
+        SelectObject(dc, font);
+    }
+}
+
+unsafe extern "system" fn header_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    id: usize,
+    data: usize,
+) -> isize {
+    unsafe {
+        let app = &*(data as *const App);
+        if message == 0x0082 {
+            RemoveWindowSubclass(window, header_proc, id);
+        } else if app.dark.get() {
+            match message {
+                0x0014 => return 1, // WM_ERASEBKGND
+                0x000f => {
+                    let mut paint: Paint = std::mem::zeroed();
+                    let dc = BeginPaint(window, &mut paint);
+                    if dc != 0 {
+                        paint_header(app, window, dc);
+                        EndPaint(window, &paint);
+                    }
+                    return 0;
+                }
+                0x0318 => {
+                    paint_header(app, window, wparam as Handle);
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        DefSubclassProc(window, message, wparam, lparam)
+    }
+}
+
 unsafe extern "system" fn window_proc(
     window: Handle,
     message: u32,
@@ -899,16 +1953,78 @@ unsafe extern "system" fn window_proc(
             match message {
                 WM_CREATE => return if app.create_controls() { 0 } else { -1 },
                 WM_SIZE => app.layout(),
+                0x0014 if app.dark.get() => {
+                    let mut area = Rect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    GetClientRect(window, &mut area);
+                    return FillRect(wparam as Handle, &area, app.background) as isize;
+                }
+                0x0024 => {
+                    // MINMAXINFO stores the minimum track size as its fourth POINT.
+                    let minimum = &mut *(lparam as *mut Point).add(3);
+                    minimum.x = 660;
+                    minimum.y = 260;
+                }
+                0x002b if lparam != 0 => {
+                    app.draw_button(&mut *(lparam as *mut DrawItem));
+                    return 1;
+                }
+                0x0133 | 0x0138 if app.dark.get() => {
+                    let edit =
+                        lparam == app.controls.get().edit || lparam == app.controls.get().extension;
+                    SetTextColor(wparam as Handle, DARK_TEXT);
+                    SetBkColor(
+                        wparam as Handle,
+                        if edit { DARK_SURFACE } else { DARK_BACKGROUND },
+                    );
+                    return if edit { app.surface } else { app.background };
+                }
                 WM_TIMER if wparam == TIMER => app.poll(),
+                WM_TIMER if wparam == SEARCH_TIMER => app.poll_search(),
+                crate::shell::CHANGED_MESSAGE if wparam == app.scan_generation.get() => {
+                    let root = app.view.borrow().root.clone();
+                    if app.job.borrow().is_none()
+                        && app.search_job.borrow().is_none()
+                        && scan::normalize_root(&app.path()).ok().as_ref() == Some(&root)
+                    {
+                        app.start();
+                    } else {
+                        let status = "Files changed. Refresh the scan to update the tree.";
+                        app.scan_status.replace(status.into());
+                        app.status(status);
+                    }
+                }
                 WM_NOTIFY if lparam != 0 => app.notify(lparam),
                 WM_COMMAND => match wparam & 0xffff {
                     ID_BROWSE => app.browse(),
                     ID_SCAN => app.start(),
                     ID_STOP => app.stop(),
+                    ID_THEME => {
+                        app.dark.set(!app.dark.get());
+                        app.apply_theme();
+                    }
+                    ID_FILTER => app.search(SearchMode::Extension(String::from_utf16_lossy(
+                        &window_text(app.controls.get().extension),
+                    ))),
+                    ID_IMAGES => app.search(SearchMode::Images),
+                    ID_DUPLICATES => app.search(SearchMode::Duplicates),
+                    ID_BACK => app.back_to_tree(),
+                    ID_REVEAL => {
+                        if let Some(index) = app.selected() {
+                            app.shell_action(index, None, true);
+                        }
+                    }
                     _ => {}
                 },
                 WM_DESTROY => {
                     if let Some(job) = app.job.borrow().as_ref() {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                    if let Some(job) = app.search_job.borrow().as_ref() {
                         job.cancel.store(true, Ordering::Relaxed);
                     }
                     PostQuitMessage(0);
@@ -973,6 +2089,17 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             controls: Cell::new(Controls::default()),
             view: RefCell::new(View::default()),
             job: RefCell::new(None),
+            search_job: RefCell::new(None),
+            results: RefCell::new(None),
+            scan_status: RefCell::new(String::new()),
+            scan_generation: Cell::new(0),
+            tree_selection: Cell::new(0),
+            dark: Cell::new(true),
+            background: CreateSolidBrush(DARK_BACKGROUND),
+            surface: CreateSolidBrush(DARK_SURFACE),
+            button_pressed: CreateSolidBrush(0x3f3f3f),
+            images_initialized: Cell::new(false),
+            icons: RefCell::new(HashMap::new()),
             reader: crate::reader_name(&reader),
             initial_path: root.unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
             benchmark,
@@ -1021,6 +2148,7 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
                 _ => {}
             }
             if message.message == WM_KEYDOWN {
+                let controls = app.controls.get();
                 match message.wparam {
                     0x74 => {
                         app.start();
@@ -1030,11 +2158,30 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
                         app.stop();
                         continue;
                     }
-                    0x0d if message.window == app.controls.get().edit => {
+                    0x0d if message.window == controls.edit => {
                         app.start();
                         continue;
                     }
-                    0x0d | 0x25 | 0x27 if message.window == app.controls.get().list => {
+                    0x0d if message.window == controls.extension => {
+                        app.search(SearchMode::Extension(String::from_utf16_lossy(
+                            &window_text(controls.extension),
+                        )));
+                        continue;
+                    }
+                    0x5d | 0x79
+                        if message.window == controls.list
+                            && (message.wparam == 0x5d || GetKeyState(0x10) < 0) =>
+                    {
+                        app.keyboard_menu();
+                        continue;
+                    }
+                    0x0d if message.window == controls.list => {
+                        app.tree_key(0x0d);
+                        continue;
+                    }
+                    0x25 | 0x27
+                        if message.window == controls.list && app.results.borrow().is_none() =>
+                    {
                         app.tree_key(message.wparam as u16);
                         continue;
                     }
