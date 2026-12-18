@@ -162,9 +162,7 @@ fn main() -> std::process::ExitCode {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() == Some(std::ffi::OsStr::new("--shell-action")) {
         return match shell::run_helper(&args.collect::<Vec<_>>()) {
-            Ok(changed) => {
-                std::process::ExitCode::from(if changed { shell::CHANGED_EXIT } else { 0 })
-            }
+            Ok(code) => std::process::ExitCode::from(code),
             Err(error) => {
                 ui::show_error(&error);
                 std::process::ExitCode::FAILURE

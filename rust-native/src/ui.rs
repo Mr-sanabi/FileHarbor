@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+use std::task::Poll;
 use std::time::Instant;
 
 type Handle = isize;
 type WindowProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
-type BrowseProc = unsafe extern "system" fn(Handle, u32, isize, isize) -> i32;
 type SubclassProc = unsafe extern "system" fn(Handle, u32, usize, isize, usize, usize) -> isize;
 
 const WM_CREATE: u32 = 0x0001;
@@ -47,6 +47,7 @@ const ID_BACK: usize = 112;
 const ID_REVEAL: usize = 113;
 const TIMER: usize = 1;
 const SEARCH_TIMER: usize = 2;
+const BROWSE_TIMER: usize = 3;
 const DARK_SURFACE: u32 = 0x242424;
 const DARK_BACKGROUND: u32 = 0x1b1b1b;
 const DARK_TEXT: u32 = 0xf0f0f0;
@@ -181,18 +182,6 @@ struct DrawItem {
     data: usize,
 }
 
-#[repr(C)]
-struct BrowseInfo {
-    owner: Handle,
-    root: *const c_void,
-    display_name: *mut u16,
-    title: *const u16,
-    flags: u32,
-    callback: Option<BrowseProc>,
-    data: isize,
-    image: i32,
-}
-
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
@@ -282,17 +271,8 @@ unsafe extern "system" {
     fn DefSubclassProc(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
 }
 
-#[link(name = "ole32")]
-unsafe extern "system" {
-    fn CoInitializeEx(reserved: *const c_void, apartment: u32) -> i32;
-    fn CoUninitialize();
-    fn CoTaskMemFree(data: *mut c_void);
-}
-
 #[link(name = "shell32")]
 unsafe extern "system" {
-    fn SHBrowseForFolderW(info: *mut BrowseInfo) -> *mut c_void;
-    fn SHGetPathFromIDListW(item: *const c_void, path: *mut u16) -> i32;
     fn SHGetFileInfoW(
         path: *const u16,
         attributes: u32,
@@ -584,8 +564,10 @@ struct App {
     view: RefCell<View>,
     job: RefCell<Option<ScanJob>>,
     search_job: RefCell<Option<SearchJob>>,
+    folder_dialog: RefCell<Option<crate::shell::Browse>>,
     results: RefCell<Option<Results>>,
     scan_status: RefCell<String>,
+    refresh_notice: Cell<Option<&'static str>>,
     scan_generation: Cell<usize>,
     tree_selection: Cell<usize>,
     dark: Cell<bool>,
@@ -955,8 +937,13 @@ impl App {
     }
 
     unsafe fn status(&self, message: &str) {
+        let text = match self.refresh_notice.get() {
+            Some(notice) if !message.is_empty() => format!("{notice} · {message}"),
+            Some(notice) => notice.to_owned(),
+            None => message.to_owned(),
+        };
         unsafe {
-            SetWindowTextW(self.controls.get().status, wide(message).as_ptr());
+            SetWindowTextW(self.controls.get().status, wide(&text).as_ptr());
         }
     }
 
@@ -970,37 +957,63 @@ impl App {
 
     unsafe fn browse(&self) {
         unsafe {
-            let initialized = CoInitializeEx(ptr::null(), 2) >= 0;
-            let mut name = [0; 260];
-            let title = wide("Choose a folder to scan");
-            let current = path_wide(&self.path());
-            let mut info = BrowseInfo {
-                owner: self.window.get(),
-                root: ptr::null(),
-                display_name: name.as_mut_ptr(),
-                title: title.as_ptr(),
-                flags: 0x251, // Include BIF_NONEWFOLDERBUTTON for the elevated read-only window.
-                callback: Some(browse_callback),
-                data: current.as_ptr() as isize,
-                image: 0,
-            };
-            let selected = SHBrowseForFolderW(&mut info);
-            if !selected.is_null() {
-                let mut path = [0; 260];
-                if SHGetPathFromIDListW(selected, path.as_mut_ptr()) != 0 {
-                    SetWindowTextW(self.controls.get().edit, path.as_ptr());
-                }
-                CoTaskMemFree(selected);
+            if self.job.borrow().is_some() || self.folder_dialog.borrow().is_some() {
+                return;
             }
-            if initialized {
-                CoUninitialize();
+            let window = self.window.get();
+            if SetTimer(window, BROWSE_TIMER, 40, 0) == 0 {
+                self.status("Could not start the folder dialog timer.");
+                return;
+            }
+            match crate::shell::Browse::start(window, &self.path()) {
+                Ok(dialog) => {
+                    self.folder_dialog.replace(Some(dialog));
+                    let controls = self.controls.get();
+                    EnableWindow(controls.browse, 0);
+                    EnableWindow(controls.scan, 0);
+                }
+                Err(error) => {
+                    KillTimer(window, BROWSE_TIMER);
+                    self.status(&error);
+                }
+            }
+        }
+    }
+
+    unsafe fn poll_browse(&self) {
+        let result = {
+            let mut pending = self.folder_dialog.borrow_mut();
+            let Some(dialog) = pending.as_mut() else {
+                return;
+            };
+            match dialog.poll() {
+                Ok(Poll::Pending) => return,
+                Ok(Poll::Ready(path)) => Ok(path),
+                Err(error) => Err(error),
+            }
+        };
+        self.folder_dialog.replace(None);
+        unsafe {
+            KillTimer(self.window.get(), BROWSE_TIMER);
+            let controls = self.controls.get();
+            EnableWindow(controls.browse, 1);
+            EnableWindow(controls.scan, i32::from(self.search_job.borrow().is_none()));
+            match result {
+                Ok(Some(path)) => {
+                    SetWindowTextW(controls.edit, path_wide(&path).as_ptr());
+                }
+                Ok(None) => {}
+                Err(error) => self.status(&error),
             }
         }
     }
 
     unsafe fn start(&self) {
         unsafe {
-            if self.job.borrow().is_some() || self.search_job.borrow().is_some() {
+            if self.job.borrow().is_some()
+                || self.search_job.borrow().is_some()
+                || self.folder_dialog.borrow().is_some()
+            {
                 return;
             }
             let root = self.path();
@@ -1079,6 +1092,7 @@ impl App {
             }));
             self.scan_generation
                 .set(self.scan_generation.get().wrapping_add(1));
+            self.refresh_notice.set(None);
             let controls = self.controls.get();
             self.view.replace(View::default());
             self.results.replace(None);
@@ -1258,10 +1272,16 @@ impl App {
             let controls = self.controls.get();
             let busy = self.job.borrow().is_some() || self.search_job.borrow().is_some();
             let in_tree = self.results.borrow().is_none();
-            let has_selection = self
+            let can_reveal = self
                 .selected()
                 .and_then(|index| self.node_id(index))
-                .is_some();
+                .is_some_and(|id| {
+                    self.view
+                        .borrow()
+                        .tree
+                        .as_ref()
+                        .is_some_and(|tree| !tree.nodes[id].wof)
+                });
             let can_search = !busy && in_tree && self.view.borrow().tree.is_some();
             for control in [
                 controls.extension,
@@ -1272,7 +1292,7 @@ impl App {
                 EnableWindow(control, i32::from(can_search));
             }
             EnableWindow(controls.back, i32::from(!busy && !in_tree));
-            EnableWindow(controls.reveal, i32::from(has_selection));
+            EnableWindow(controls.reveal, i32::from(can_reveal));
         }
     }
 
@@ -1387,10 +1407,14 @@ impl App {
                                             total
                                         })
                                         .collect();
-                                    let status = format!(
-                                        "{} duplicate groups · {total} files · {skipped} skipped",
-                                        groups.len()
+                                    let mut status = format!(
+                                        "{} duplicate groups · {total} files · {} skipped",
+                                        groups.len(),
+                                        skipped.other + skipped.wof
                                     );
+                                    if skipped.wof != 0 {
+                                        status.push_str(&format!(" ({} WOF)", skipped.wof));
+                                    }
                                     Results {
                                         rows: Vec::new(),
                                         duplicates: Some(groups),
@@ -1465,7 +1489,10 @@ impl App {
             self.search_job.replace(None);
             KillTimer(self.window.get(), SEARCH_TIMER);
             let controls = self.controls.get();
-            EnableWindow(controls.scan, 1);
+            EnableWindow(
+                controls.scan,
+                i32::from(self.folder_dialog.borrow().is_none()),
+            );
             EnableWindow(controls.stop, 0);
             if cancelled {
                 self.status("Search stopped.");
@@ -1633,6 +1660,11 @@ impl App {
                 let Some(tree) = view.tree.as_ref() else {
                     return;
                 };
+                if tree.nodes[id].wof {
+                    drop(view);
+                    self.status("WOF files are included for size reporting only.");
+                    return;
+                }
                 (
                     scan::node_path(&view.root, &tree.nodes, id),
                     (tree.serial, tree.nodes[id].reference),
@@ -1830,20 +1862,6 @@ impl App {
     }
 }
 
-unsafe extern "system" fn browse_callback(
-    window: Handle,
-    message: u32,
-    _: isize,
-    data: isize,
-) -> i32 {
-    if message == 1 {
-        unsafe {
-            send(window, 0x0467, 1, data);
-        }
-    }
-    0
-}
-
 unsafe fn paint_header(app: &App, header: Handle, dc: Handle) {
     unsafe {
         let mut bounds: Rect = std::mem::zeroed();
@@ -1985,17 +2003,25 @@ unsafe extern "system" fn window_proc(
                 }
                 WM_TIMER if wparam == TIMER => app.poll(),
                 WM_TIMER if wparam == SEARCH_TIMER => app.poll_search(),
-                crate::shell::CHANGED_MESSAGE if wparam == app.scan_generation.get() => {
+                WM_TIMER if wparam == BROWSE_TIMER => app.poll_browse(),
+                crate::shell::CHANGED_MESSAGE => {
                     let root = app.view.borrow().root.clone();
-                    if app.job.borrow().is_none()
+                    if lparam == isize::from(crate::shell::CHANGED_EXIT)
+                        && wparam == app.scan_generation.get()
+                        && app.job.borrow().is_none()
                         && app.search_job.borrow().is_none()
+                        && app.folder_dialog.borrow().is_none()
                         && scan::normalize_root(&app.path()).ok().as_ref() == Some(&root)
                     {
                         app.start();
                     } else {
-                        let status = "Files changed. Refresh the scan to update the tree.";
-                        app.scan_status.replace(status.into());
-                        app.status(status);
+                        let notice = if lparam == isize::from(crate::shell::CUT_EXIT) {
+                            "Refresh after pasting the cut item."
+                        } else {
+                            "Files changed. Refresh to verify the current tree."
+                        };
+                        app.refresh_notice.set(Some(notice));
+                        app.status("");
                     }
                 }
                 WM_NOTIFY if lparam != 0 => app.notify(lparam),
@@ -2021,6 +2047,7 @@ unsafe extern "system" fn window_proc(
                     _ => {}
                 },
                 WM_DESTROY => {
+                    app.folder_dialog.replace(None);
                     if let Some(job) = app.job.borrow().as_ref() {
                         job.cancel.store(true, Ordering::Relaxed);
                     }
@@ -2090,8 +2117,10 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             view: RefCell::new(View::default()),
             job: RefCell::new(None),
             search_job: RefCell::new(None),
+            folder_dialog: RefCell::new(None),
             results: RefCell::new(None),
             scan_status: RefCell::new(String::new()),
+            refresh_notice: Cell::new(None),
             scan_generation: Cell::new(0),
             tree_selection: Cell::new(0),
             dark: Cell::new(true),

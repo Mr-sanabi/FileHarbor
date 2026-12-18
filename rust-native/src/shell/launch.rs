@@ -2,6 +2,7 @@ use super::{win_error, window_pid, Handle};
 use std::ffi::{c_void, OsStr, OsString};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::IntoRawHandle;
 use std::ptr::{null, null_mut};
 
 #[repr(C)]
@@ -105,6 +106,35 @@ impl Drop for KernelHandle {
     }
 }
 
+pub(super) struct Child {
+    process: KernelHandle,
+    pub pid: u32,
+}
+
+impl Child {
+    fn status(&self, timeout: u32) -> Result<Option<u32>, String> {
+        match unsafe { WaitForSingleObject(self.process.0, timeout) } {
+            0 => {
+                let mut status = 0;
+                if unsafe { GetExitCodeProcess(self.process.0, &mut status) } == 0 {
+                    return Err(win_error());
+                }
+                Ok(Some(status))
+            }
+            258 => Ok(None),
+            _ => Err(win_error()),
+        }
+    }
+
+    pub fn try_status(&self) -> Result<Option<u32>, String> {
+        self.status(0)
+    }
+
+    pub fn terminate(&self) {
+        unsafe { TerminateProcess(self.process.0, 1) };
+    }
+}
+
 struct Attributes(*mut c_void);
 impl Drop for Attributes {
     fn drop(&mut self) {
@@ -175,10 +205,13 @@ fn quoted(command: &mut Vec<u16>, value: &OsStr) {
 }
 
 fn notify_changed(window: Handle, generation: usize, result: Option<u32>) {
-    if result == Some(u32::from(super::CHANGED_EXIT)) {
-        unsafe {
-            PostMessageW(window, super::CHANGED_MESSAGE, generation, 0);
-        }
+    let Some(result) = result.filter(|&code| {
+        code == u32::from(super::CHANGED_EXIT) || code == u32::from(super::CUT_EXIT)
+    }) else {
+        return;
+    };
+    unsafe {
+        PostMessageW(window, super::CHANGED_MESSAGE, generation, result as isize);
     }
 }
 
@@ -186,27 +219,29 @@ pub(super) fn ordinary(
     arguments: &[OsString],
     notify: Option<(Handle, usize)>,
 ) -> Result<(), String> {
+    let child = spawn_ordinary(arguments)?;
+    if let Some((window, generation)) = notify {
+        std::thread::spawn(move || {
+            notify_changed(window, generation, child.status(u32::MAX).ok().flatten());
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn spawn_ordinary(arguments: &[OsString]) -> Result<Child, String> {
     let current = token(unsafe { GetCurrentProcess() }, 8)?;
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     if !is_elevated(current.0)? {
-        let mut child = std::process::Command::new(executable)
+        let child = std::process::Command::new(executable)
             .args(arguments)
             .spawn()
             .map_err(|error| error.to_string())?;
-        unsafe {
-            AllowSetForegroundWindow(child.id());
-        }
-        if let Some((window, generation)) = notify {
-            std::thread::spawn(move || {
-                let result = child
-                    .wait()
-                    .ok()
-                    .and_then(|status| status.code())
-                    .map(|code| code as u32);
-                notify_changed(window, generation, result);
-            });
-        }
-        return Ok(());
+        let pid = child.id();
+        unsafe { AllowSetForegroundWindow(pid) };
+        return Ok(Child {
+            process: KernelHandle(child.into_raw_handle() as Handle),
+            pid,
+        });
     }
 
     unsafe {
@@ -294,18 +329,11 @@ pub(super) fn ordinary(
         })();
         if start.is_err() {
             TerminateProcess(process.0, 1);
-        } else if let Some((window, generation)) = notify {
-            std::thread::spawn(move || {
-                let handle = &process;
-                if WaitForSingleObject(handle.0, u32::MAX) == 0 {
-                    let mut status = 0;
-                    if GetExitCodeProcess(handle.0, &mut status) != 0 {
-                        notify_changed(window, generation, Some(status));
-                    }
-                }
-            });
         }
-        start
+        start.map(|()| Child {
+            process,
+            pid: child.pid,
+        })
     }
 }
 

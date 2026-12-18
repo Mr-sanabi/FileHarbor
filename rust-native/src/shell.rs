@@ -1,6 +1,9 @@
 //! Shell actions run in a separate STA with the interactive user's permissions.
+mod browse;
 mod launch;
 mod rename;
+
+pub use browse::Browse;
 
 use std::ffi::{c_void, OsString};
 use std::io;
@@ -35,6 +38,7 @@ const MENU_ITEM: u32 = 0x80;
 const MENU_EXTENDED_VERBS: u32 = 0x100;
 pub const CHANGED_MESSAGE: u32 = 0x805a;
 pub const CHANGED_EXIT: u8 = 10;
+pub const CUT_EXIT: u8 = 11;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -482,7 +486,7 @@ fn popup(
     point: Point,
     extended: bool,
     validate: impl Fn() -> Result<(), String>,
-) -> Result<bool, String> {
+) -> Result<u8, String> {
     unsafe {
         let dpi = GetWindowDpiAwarenessContext(source);
         if dpi != 0 {
@@ -573,11 +577,11 @@ fn popup(
         }
         let command = track(owner.0, menu.0, &context, point)?;
         if command == 0 {
-            return Ok(false);
+            return Ok(0);
         }
         validate()?;
         if command == EXPLORER_COMMAND {
-            return explore(path, owner.0).map(|()| false);
+            return explore(path, owner.0).map(|()| 0);
         }
         if command > MAX_SHELL_COMMAND {
             return Err("Windows returned an invalid menu command".into());
@@ -589,10 +593,10 @@ fn popup(
                 .file_name()
                 .ok_or("The selected root cannot be renamed")?;
             let Some(replacement) = rename::prompt(owner.0, name)? else {
-                return Ok(false);
+                return Ok(0);
             };
             if replacement == name.encode_wide().collect::<Vec<_>>() {
-                return Ok(false);
+                return Ok(0);
             }
             validate()?;
             let rename_item: unsafe extern "system" fn(
@@ -615,7 +619,7 @@ fn popup(
                 ),
                 "Windows could not rename the item",
             )
-            .map(|()| true);
+            .map(|()| CHANGED_EXIT);
         }
         let directory = path.parent().map(path_wide);
         let mut invoke: InvokeInfo = zeroed();
@@ -639,11 +643,19 @@ fn popup(
                 "Windows could not preserve the clipboard",
             )?;
         }
-        Ok(matches!(verb.as_str(), "delete" | "paste" | "pastelink"))
+        Ok(match verb.as_str() {
+            "delete" | "paste" | "pastelink" => CHANGED_EXIT,
+            "cut" => CUT_EXIT,
+            _ => 0,
+        })
     }
 }
 
-pub fn run_helper(arguments: &[OsString]) -> Result<bool, String> {
+pub fn run_helper(arguments: &[OsString]) -> Result<u8, String> {
+    if arguments.first().and_then(|argument| argument.to_str()) == Some("browse") {
+        launch::check_current()?;
+        return browse::run(&arguments[1..]);
+    }
     if arguments.len() != 9 {
         return Err("Invalid Shell action".into());
     }
@@ -679,8 +691,8 @@ pub fn run_helper(arguments: &[OsString]) -> Result<bool, String> {
     )?;
     let _apartment = Apartment;
     match text(0)? {
-        "open" => execute(0, path, "open").map(|()| false),
-        "reveal" => explore(path, 0).map(|()| false),
+        "open" => execute(0, path, "open").map(|()| 0),
+        "reveal" => explore(path, 0).map(|()| 0),
         "menu" => popup(source, path, point, text(7)? == "1", validate),
         _ => Err("Invalid Shell action".into()),
     }

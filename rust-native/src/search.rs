@@ -124,19 +124,25 @@ pub struct DuplicateGroup {
     pub allocated_partial: bool,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DuplicateSkips {
+    pub other: usize,
+    pub wof: usize,
+}
+
 pub fn find_duplicates(
     tree: &Tree,
     root: &Path,
     folder_id: usize,
     cancelled: &AtomicBool,
-) -> Result<(Vec<DuplicateGroup>, usize)> {
+) -> Result<(Vec<DuplicateGroup>, DuplicateSkips)> {
     let folder = tree
         .nodes
         .get(folder_id)
         .filter(|node| node.directory && !node.skipped)
         .ok_or("Choose a scanned folder")?;
     let mut by_size = Buckets::default();
-    let mut skipped = 0;
+    let mut skipped = DuplicateSkips::default();
     let mut stack = vec![folder.children.iter()];
     while let Some(children) = stack.last_mut() {
         let Some(&id) = children.next() else {
@@ -149,10 +155,12 @@ pub fn find_duplicates(
             if !node.children.is_empty() {
                 stack.push(node.children.iter());
             }
+        } else if node.wof {
+            skipped.wof += 1;
         } else if let Some(size) = node.logical.filter(|_| !node.skipped && !node.link) {
             by_size.push(size, id);
         } else {
-            skipped += 1;
+            skipped.other += 1;
         }
     }
     check_cancelled(cancelled)?;
@@ -184,7 +192,7 @@ pub fn find_duplicates(
                 Ok((digest, identity, allocated)) => {
                     by_digest.push(digest, (id, identity, allocated))
                 }
-                Err(DigestError::Unavailable) => skipped += 1,
+                Err(DigestError::Unavailable) => skipped.other += 1,
                 Err(DigestError::Search(error)) => return Err(error),
             }
         }
@@ -408,7 +416,10 @@ mod tests {
             panic!("expected one group, got {groups:?}");
         };
         assert_eq!(group.files, [second, first]);
-        assert_eq!((group.copies, group.size, skipped), (2, 3, 3));
+        assert_eq!(
+            (group.copies, group.size, skipped.other, skipped.wof),
+            (2, 3, 3, 0)
+        );
         assert!(!group.allocated_partial);
         let (groups, _) = find_duplicates(&tree, &root.0, 0, &cancel).unwrap();
         assert_eq!(groups[0].copies, 3);
@@ -439,7 +450,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let (groups, skipped) = find_duplicates(&tree, &root.0, level3, &cancel).unwrap();
         assert!(groups.is_empty());
-        assert_eq!(skipped, 0);
+        assert_eq!(skipped, DuplicateSkips::default());
 
         let copy = add(&mut tree, level3, "copy.bin", Some(8192));
         let copy_path = node_path(&root.0, &tree.nodes, copy);
@@ -456,6 +467,25 @@ mod tests {
         assert_eq!(groups[0].files, [source, alias, copy]);
         assert_eq!(groups[0].copies, 2);
         assert_eq!(groups[0].allocated, Some(expected));
+    }
+
+    #[test]
+    fn wof_files_are_counted_separately_and_excluded_from_duplicate_groups() {
+        let root = TempRoot::new();
+        let mut tree = tree();
+        let ordinary = add(&mut tree, 0, "ordinary.bin", Some(3));
+        let wof = add(&mut tree, 0, "wof.bin", Some(3));
+        let unique_wof = add(&mut tree, 0, "unique-wof.bin", Some(5));
+        tree.nodes[wof].wof = true;
+        tree.nodes[unique_wof].wof = true;
+        for id in [ordinary, wof] {
+            fs::write(node_path(&root.0, &tree.nodes, id), b"abc").unwrap();
+        }
+
+        let (groups, skipped) =
+            find_duplicates(&tree, &root.0, 0, &AtomicBool::new(false)).unwrap();
+        assert!(groups.is_empty());
+        assert_eq!(skipped, DuplicateSkips { other: 0, wof: 2 });
     }
 
     #[test]

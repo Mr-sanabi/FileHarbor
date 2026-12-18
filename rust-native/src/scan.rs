@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use record::{Name, Record, DATA_COMPRESSED, DATA_SPARSE};
-use volume::{case_equal, invariant_lowercase, path_reference, Volume};
+use volume::{case_equal, invariant_lowercase, path_reference, verify_scan_root, Volume};
 
 type Result<T> = std::result::Result<T, String>;
 const INDEX_MASK: u64 = (1 << 48) - 1;
@@ -53,6 +53,7 @@ pub struct Node {
     pub hardlink_alias: bool,
     pub link: bool,
     pub skipped: bool,
+    pub wof: bool,
     modified: Option<NonZeroI64>,
     pub reference: u64,
 }
@@ -107,9 +108,9 @@ fn scan_impl(
         |ordinal, record| index.insert(ordinal, record),
     )?;
     index.resolve_extensions(cancelled)?;
-    let selected = index.resolve_root(&components, cancelled)?;
-    if !components.is_empty() && path_reference(&path, geometry.serial)? != selected {
-        return Err("Win32 could not confirm the selected NTFS directory reference".into());
+    let (selected, expected_path) = index.resolve_root(&components, cancelled)?;
+    if !components.is_empty() {
+        verify_scan_root(&path, &expected_path, geometry.serial, selected)?;
     }
     let tree_start = parse_start.map(|start| {
         let now = Instant::now();
@@ -132,6 +133,10 @@ fn scan_impl(
     });
     state.deduplicate(&path, &mut tree, cancelled)?;
     state.aggregate(&mut tree, cancelled)?;
+    check_cancelled(cancelled)?;
+    if !components.is_empty() {
+        verify_scan_root(&path, &expected_path, geometry.serial, selected)?;
+    }
     if let (Some(stages), Some(start)) = (stages, aggregation_start) {
         stages.aggregation = start.elapsed();
     }
@@ -278,8 +283,13 @@ impl Index {
         Ok(())
     }
 
-    fn resolve_root(&self, components: &[Vec<u16>], cancelled: &AtomicBool) -> Result<u64> {
+    fn resolve_root(
+        &self,
+        components: &[Vec<u16>],
+        cancelled: &AtomicBool,
+    ) -> Result<(u64, PathBuf)> {
         let mut selected = self.root;
+        let mut expected_path = PathBuf::from(r"\");
         for component in components {
             check_cancelled(cancelled)?;
             let siblings = self
@@ -311,11 +321,12 @@ impl Index {
                     "Selected path includes an unverified directory or reparse point".into(),
                 );
             }
+            expected_path.push(OsString::from_wide(&entry.0));
         }
         if !traversable(&self.records[&selected]) {
             return Err("MFT scan root is not a traversable directory".into());
         }
-        Ok(selected)
+        Ok((selected, expected_path))
     }
 
     fn tree(
@@ -477,6 +488,7 @@ impl Node {
             hardlink_alias: false,
             link: false,
             skipped: false,
+            wof: false,
             modified: None,
             reference: 0,
         }
@@ -545,7 +557,8 @@ impl BuildState {
         let flags = record.attributes.unwrap_or(0);
         let link = record.reparse_tag.is_some() || flags & REPARSE != 0;
         let blocked = link || flags & BLOCKED != 0;
-        let wof = record.reparse_tag == Some(WOF) && flags & (BLOCKED & !REPARSE) == 0;
+        let wof_file = !record.directory && record.reparse_tag == Some(WOF);
+        let wof = wof_file && flags & (BLOCKED & !REPARSE) == 0;
         let mut hardlink = false;
         let mut error = false;
         let mut skipped = false;
@@ -586,6 +599,7 @@ impl BuildState {
         // A successfully measured WOF file has the same link flag as an ordinary entry.
         node.link = link && (!wof || skipped);
         node.skipped = skipped;
+        node.wof = wof_file;
         node.set_modified(modified);
         node.partial |= error || skipped;
         node.allocated_partial |= error || skipped;
@@ -854,6 +868,71 @@ mod tests {
             reparse_tag: Some(0xa0000003),
             ..Record::default()
         }));
+    }
+
+    #[test]
+    fn root_resolution_rejects_junction_reported_in_an_extension() {
+        let cancelled = AtomicBool::new(false);
+        let root = (1 << 48) | ROOT_RECORD;
+        let reference = (1 << 48) | RESERVED;
+        let extension = (2 << 48) | (RESERVED + 1);
+        let folder: Vec<u16> = "selected".encode_utf16().collect();
+        let mut index = Index::default();
+        index
+            .insert(
+                ROOT_RECORD,
+                Record {
+                    sequence: 1,
+                    directory: true,
+                    attributes: Some(0),
+                    ..Record::default()
+                },
+            )
+            .unwrap();
+        index
+            .insert(
+                RESERVED,
+                Record {
+                    sequence: 1,
+                    directory: true,
+                    attributes: Some(0),
+                    names: vec![Name {
+                        parent: root,
+                        namespace: 1,
+                        text: folder.clone(),
+                    }],
+                    has_list: true,
+                    extensions: Some(vec![extension]),
+                    ..Record::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            index
+                .resolve_root(&["SELECTED".encode_utf16().collect()], &cancelled)
+                .unwrap(),
+            (reference, PathBuf::from(r"\selected"))
+        );
+        assert_eq!(
+            index.resolve_extensions(&cancelled).unwrap_err(),
+            "MFT attribute list refers to a missing extension"
+        );
+        index
+            .insert(
+                RESERVED + 1,
+                Record {
+                    sequence: 2,
+                    base: reference,
+                    reparse_tag: Some(0xa0000003),
+                    ..Record::default()
+                },
+            )
+            .unwrap();
+        index.resolve_extensions(&cancelled).unwrap();
+        assert_eq!(
+            index.resolve_root(&[folder], &cancelled).unwrap_err(),
+            "Selected path includes an unverified directory or reparse point"
+        );
     }
 
     fn test_tree() -> (Tree, BuildState) {

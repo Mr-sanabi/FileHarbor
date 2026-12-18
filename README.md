@@ -22,7 +22,8 @@ NTFS volume:
 ```
 
 Choose **Browse…**, then choose a local NTFS drive or folder and click
-**Scan / Refresh**. To start immediately at a known path:
+**Scan / Refresh**. The folder picker runs with ordinary Explorer permissions.
+To start immediately at a known path:
 
 ```powershell
 .\rust-native\target\release\fileharbor-native-rust.exe --mft-reader ioctl --scan-root D:\
@@ -39,7 +40,9 @@ when the operation ends.
   keys to browse a branch. A **≥** marks a partial size.
 - Select a directory to filter its immediate children by extension or
   choose **Images**. **Duplicates** searches its subtree using file size and
-  SHA-256. Hard-link paths for one physical file count as one copy.
+  SHA-256. Hard-link paths for one physical file count as one copy. WOF files
+  are listed for size reporting and counted separately as skipped in duplicate
+  searches. Windows Shell actions are disabled for WOF files.
 - Right-click a tree or result row, or press Shift+F10, for the classic
   Windows Shell menu. **Show in Explorer** opens the containing folder or
   selects the file. Shell actions run with the ordinary Explorer token.

@@ -15,6 +15,7 @@ const FILE_RECORD: u32 = 0x90068;
 const BATCH: usize = 1024 * 1024;
 const BLOCKED: u32 = 0x400 | 0x1000 | 0x40000 | 0x400000;
 const OPEN_REPARSE_NO_RECALL: u32 = 0x00300000;
+const VOLUME_NAME_NONE: u32 = 4;
 type Handle = *mut c_void;
 
 #[link(name = "kernel32")]
@@ -58,6 +59,7 @@ extern "system" {
     ) -> Handle;
     fn GetFileInformationByHandleEx(handle: Handle, class: i32, info: *mut c_void, len: u32)
         -> i32;
+    fn GetFinalPathNameByHandleW(file: Handle, path: *mut u16, len: u32, flags: u32) -> u32;
     fn CompareStringOrdinal(
         first: *const u16,
         first_len: i32,
@@ -541,10 +543,13 @@ impl Volume {
     }
 }
 
-pub(super) fn path_reference(path: &Path, serial: u64) -> Result<u64> {
+fn open_path_metadata(path: &Path) -> Result<File> {
     let mut extended = std::ffi::OsString::from(r"\\?\");
     extended.push(path);
-    let file = File::open(&extended, 0x80, 7, OPEN_REPARSE_NO_RECALL | 0x02000000)?;
+    File::open(&extended, 0x80, 7, OPEN_REPARSE_NO_RECALL | 0x02000000)
+}
+
+fn file_reference(file: &File, serial: u64) -> Result<u64> {
     let tag: AttributeTagInfo = unsafe { file.info(9)? };
     let standard: StandardInfo = unsafe { file.info(1)? };
     if tag.attributes & BLOCKED != 0 || standard.delete_pending != 0 {
@@ -555,6 +560,43 @@ pub(super) fn path_reference(path: &Path, serial: u64) -> Result<u64> {
         return Err("The path does not match the selected NTFS volume".into());
     }
     Ok(info.id[0])
+}
+
+pub(super) fn path_reference(path: &Path, serial: u64) -> Result<u64> {
+    file_reference(&open_path_metadata(path)?, serial)
+}
+
+pub(super) fn verify_scan_root(
+    path: &Path,
+    expected_path: &Path,
+    serial: u64,
+    reference: u64,
+) -> Result<()> {
+    let file = open_path_metadata(path)?;
+    if file_reference(&file, serial)? != reference {
+        return Err("Win32 could not confirm the selected NTFS directory reference".into());
+    }
+    // The full reference verifies the volume and directory. The normalized path
+    // also reveals a junction in an ancestor that still leads to that directory.
+    let expected: Vec<_> = expected_path.as_os_str().encode_wide().collect();
+    let mut actual = vec![0u16; expected.len() + 1];
+    let count = unsafe {
+        GetFinalPathNameByHandleW(
+            file.0,
+            actual.as_mut_ptr(),
+            actual.len() as u32,
+            VOLUME_NAME_NONE,
+        )
+    } as usize;
+    if count == 0 {
+        return Err(os_error(
+            "Win32 could not resolve the selected directory path",
+        ));
+    }
+    if count != expected.len() || actual[..count] != expected {
+        return Err("The path to the selected directory changed during the scan. Verify the path before scanning again.".into());
+    }
+    Ok(())
 }
 
 fn validate_extents(g: &Geometry, runs: &[(u64, u64)]) -> Result<()> {
