@@ -19,6 +19,8 @@
 
 ## Производительность
 
+- [Миграция на Rust](performance/RUST_MIGRATION.md) — сравнение новой сборки с Win32-прототипом на C: и D:.
+
 - [Замеры M2 и M3](performance/BENCHMARKS.md) — результаты Standard и MFT, сравнение с TreeSize и FreeSize.
 - [Анализ производительности M3](performance/PERFORMANCE_ANALYSIS.md) — профили сканера, различия в счётчиках и ход работы над MFT.
 - [Отзывчивость каталога SQLite](performance/PERFORMANCE.md) — замеры раннего каталога и влияние оптимизаций запросов.
