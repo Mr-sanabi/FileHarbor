@@ -5,7 +5,6 @@
 # Local Codex configuration, instructions, skills, and design tooling
 .codex/
 .agents/
-AGENTS.md
 AGENTS.override.md
 .impeccable/
 
@@ -31,6 +30,7 @@ dist/
 
 # Local catalog, quarantine state, and SQLite sidecar files
 /data/
+/rust-native/target/
 *.db
 *.db-*
 *.sqlite
