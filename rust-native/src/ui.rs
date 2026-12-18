@@ -458,7 +458,7 @@ impl View {
             1 => size_text(node.logical, node.partial),
             2 => size_text(node.allocated, node.allocated_partial),
             3 => {
-                let Some(parent) = node.parent.map(|index| &tree.nodes[index]) else {
+                let Some(parent) = node.parent().map(|index| &tree.nodes[index]) else {
                     return "100.0%".encode_utf16().collect();
                 };
                 match (node.logical, parent.logical) {
@@ -1360,7 +1360,7 @@ impl App {
                     if node.directory {
                         id
                     } else {
-                        node.parent.unwrap_or(0)
+                        node.parent().unwrap_or(0)
                     },
                 )
             };

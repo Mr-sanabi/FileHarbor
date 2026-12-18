@@ -301,7 +301,7 @@ fn digest(
     buffer: &mut [u8],
     cancelled: &AtomicBool,
 ) -> std::result::Result<Digest, DigestError> {
-    let mut content = Content::open(path, size, node.modified, snapshot)?;
+    let mut content = Content::open(path, size, node.modified(), snapshot)?;
     let hash = sha256.start()?;
     let mut total = 0;
     loop {
@@ -392,7 +392,7 @@ mod tests {
         for id in [first, second, changed, outside] {
             fs::write(node_path(&root.0, &tree.nodes, id), b"abc").unwrap();
         }
-        tree.nodes[changed].modified = Some(0);
+        tree.nodes[changed].set_modified(Some(0));
         fs::write(node_path(&root.0, &tree.nodes, different), b"xyz").unwrap();
         fs::write(
             node_path(&root.0, &tree.nodes, folder).join("unscanned.txt"),
@@ -508,23 +508,13 @@ mod tests {
 
     fn add(tree: &mut Tree, parent: usize, name: &str, logical: Option<u64>) -> usize {
         let id = tree.nodes.len();
-        tree.nodes.push(Node {
-            name: name.encode_utf16().collect(),
-            parent: (id != 0).then_some(parent),
-            children: Vec::new(),
-            directory: logical.is_none(),
+        tree.nodes.push(Node::new(
+            name.encode_utf16().collect(),
+            (id != 0).then_some(parent),
+            logical.is_none(),
             logical,
-            allocated: None,
-            partial: false,
-            allocated_partial: false,
-            files: 0,
-            folders: 0,
-            hardlink_alias: false,
-            link: false,
-            skipped: false,
-            modified: None,
-            reference: 0,
-        });
+            None,
+        ));
         if id != 0 {
             tree.nodes[parent].children.push(id);
         }

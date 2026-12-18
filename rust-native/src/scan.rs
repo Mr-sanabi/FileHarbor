@@ -5,6 +5,7 @@ mod volume;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::num::{NonZeroI64, NonZeroUsize};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +41,7 @@ pub struct Tree {
 #[derive(Debug)]
 pub struct Node {
     pub name: Vec<u16>,
-    pub parent: Option<usize>,
+    parent: Option<NonZeroUsize>,
     pub children: Vec<usize>,
     pub directory: bool,
     pub logical: Option<u64>,
@@ -52,7 +53,7 @@ pub struct Node {
     pub hardlink_alias: bool,
     pub link: bool,
     pub skipped: bool,
-    pub modified: Option<i64>,
+    modified: Option<NonZeroI64>,
     pub reference: u64,
 }
 
@@ -335,10 +336,11 @@ impl Index {
         let mut state = BuildState::default();
         let mut root = Node::new(name, None, true, Some(0), Some(0));
         root.reference = selected;
-        root.modified = self
-            .records
-            .get(&selected)
-            .and_then(|record| record.modified);
+        root.set_modified(
+            self.records
+                .get(&selected)
+                .and_then(|record| record.modified),
+        );
         state.add(&mut tree, root, false);
         let mut pending = vec![(0, selected)];
         let mut seen = HashSet::from([selected]);
@@ -454,7 +456,7 @@ fn parsed_metrics(record: &Record) -> Option<Metrics> {
 }
 
 impl Node {
-    fn new(
+    pub(crate) fn new(
         name: Vec<u16>,
         parent: Option<usize>,
         directory: bool,
@@ -463,7 +465,7 @@ impl Node {
     ) -> Self {
         Self {
             name,
-            parent,
+            parent: parent.and_then(|index| NonZeroUsize::new(index + 1)),
             children: Vec::new(),
             directory,
             logical,
@@ -478,6 +480,20 @@ impl Node {
             modified: None,
             reference: 0,
         }
+    }
+
+    pub fn parent(&self) -> Option<usize> {
+        self.parent.map(|index| index.get() - 1)
+    }
+
+    // Keep an absent timestamp in the same word as present NTFS timestamps.
+    // Encoded values are milliseconds since the Windows epoch, plus one.
+    pub(crate) fn set_modified(&mut self, time: Option<i64>) {
+        self.modified = time.and_then(|time| NonZeroI64::new(time + 11_644_473_600_001));
+    }
+
+    pub fn modified(&self) -> Option<i64> {
+        self.modified.map(|time| time.get() - 11_644_473_600_001)
     }
 }
 
@@ -501,7 +517,7 @@ struct BuildState {
 impl BuildState {
     fn add(&mut self, tree: &mut Tree, node: Node, incomplete: bool) {
         let index = tree.nodes.len();
-        if let Some(parent) = node.parent {
+        if let Some(parent) = node.parent() {
             tree.nodes[parent].children.push(index);
         }
         self.measured
@@ -570,7 +586,7 @@ impl BuildState {
         // A successfully measured WOF file has the same link flag as an ordinary entry.
         node.link = link && (!wof || skipped);
         node.skipped = skipped;
-        node.modified = modified;
+        node.set_modified(modified);
         node.partial |= error || skipped;
         node.allocated_partial |= error || skipped;
         Entry {
@@ -644,7 +660,7 @@ impl BuildState {
             check_cancelled(cancelled)?;
             let (ancestors, descendants) = tree.nodes.split_at_mut(id);
             let child = &descendants[0];
-            let parent_id = child.parent.unwrap();
+            let parent_id = child.parent().unwrap();
             let parent = &mut ancestors[parent_id];
             parent.logical = Some(sum(parent.logical, child.logical)?);
             parent.allocated = Some(sum(parent.allocated, child.allocated)?);
@@ -680,7 +696,7 @@ fn is_hardlink(record: &Record) -> bool {
 
 pub(crate) fn node_path(root: &Path, nodes: &[Node], mut id: usize) -> PathBuf {
     let mut components = Vec::new();
-    while let Some(parent) = nodes[id].parent {
+    while let Some(parent) = nodes[id].parent() {
         components.push(&nodes[id].name);
         id = parent;
     }
