@@ -557,6 +557,11 @@ struct SearchJob {
     started: Instant,
 }
 
+struct ShellJobs {
+    root: PathBuf,
+    count: usize,
+}
+
 struct App {
     window: Cell<Handle>,
     instance: Handle,
@@ -569,6 +574,7 @@ struct App {
     scan_status: RefCell<String>,
     refresh_notice: Cell<Option<&'static str>>,
     scan_generation: Cell<usize>,
+    shell_jobs: RefCell<HashMap<usize, ShellJobs>>,
     tree_selection: Cell<usize>,
     dark: Cell<bool>,
     background: Handle,
@@ -1675,14 +1681,21 @@ impl App {
                 if ClientToScreen(self.controls.get().list, &mut point) == 0 {
                     return;
                 }
-                crate::shell::context_menu(
-                    window,
-                    &path,
-                    point.x,
-                    point.y,
-                    snapshot,
-                    self.scan_generation.get(),
-                )
+                let generation = self.scan_generation.get();
+                let result = crate::shell::context_menu(
+                    window, &path, point.x, point.y, snapshot, generation,
+                );
+                if result.is_ok() {
+                    self.shell_jobs
+                        .borrow_mut()
+                        .entry(generation)
+                        .or_insert_with(|| ShellJobs {
+                            root: self.view.borrow().root.clone(),
+                            count: 0,
+                        })
+                        .count += 1;
+                }
+                result
             } else if reveal {
                 crate::shell::reveal(window, &path, snapshot)
             } else {
@@ -1695,6 +1708,50 @@ impl App {
                     wide("FileHarbor").as_ptr(),
                     0x10,
                 );
+            }
+        }
+    }
+
+    unsafe fn shell_completed(&self, generation: usize, code: isize) {
+        let job = self.job.borrow();
+        let view = self.view.borrow();
+        let root = job.as_ref().map_or(&view.root, |job| &job.root);
+        let mut jobs = self.shell_jobs.borrow_mut();
+        let Some(pending) = jobs.get_mut(&generation) else {
+            return;
+        };
+        let same_root = pending.root == *root;
+        pending.count -= 1;
+        if pending.count == 0 {
+            jobs.remove(&generation);
+        }
+        let notice = match code {
+            code if code == isize::from(crate::shell::CHANGED_EXIT) => {
+                "Files changed. Refresh to verify the current tree."
+            }
+            code if code == isize::from(crate::shell::CUT_EXIT) => {
+                "Refresh after pasting the cut item."
+            }
+            _ => return,
+        };
+        if !same_root {
+            return;
+        }
+        let refresh_now = code == isize::from(crate::shell::CHANGED_EXIT)
+            && generation == self.scan_generation.get()
+            && job.is_none()
+            && self.search_job.borrow().is_none()
+            && self.folder_dialog.borrow().is_none()
+            && scan::normalize_root(&self.path()).ok().as_ref() == Some(root);
+        drop(view);
+        drop(job);
+        drop(jobs);
+        unsafe {
+            if refresh_now {
+                self.start();
+            } else {
+                self.refresh_notice.set(Some(notice));
+                self.status("");
             }
         }
     }
@@ -2004,26 +2061,7 @@ unsafe extern "system" fn window_proc(
                 WM_TIMER if wparam == TIMER => app.poll(),
                 WM_TIMER if wparam == SEARCH_TIMER => app.poll_search(),
                 WM_TIMER if wparam == BROWSE_TIMER => app.poll_browse(),
-                crate::shell::CHANGED_MESSAGE => {
-                    let root = app.view.borrow().root.clone();
-                    if lparam == isize::from(crate::shell::CHANGED_EXIT)
-                        && wparam == app.scan_generation.get()
-                        && app.job.borrow().is_none()
-                        && app.search_job.borrow().is_none()
-                        && app.folder_dialog.borrow().is_none()
-                        && scan::normalize_root(&app.path()).ok().as_ref() == Some(&root)
-                    {
-                        app.start();
-                    } else {
-                        let notice = if lparam == isize::from(crate::shell::CUT_EXIT) {
-                            "Refresh after pasting the cut item."
-                        } else {
-                            "Files changed. Refresh to verify the current tree."
-                        };
-                        app.refresh_notice.set(Some(notice));
-                        app.status("");
-                    }
-                }
+                crate::shell::COMPLETED_MESSAGE => app.shell_completed(wparam, lparam),
                 WM_NOTIFY if lparam != 0 => app.notify(lparam),
                 WM_COMMAND => match wparam & 0xffff {
                     ID_BROWSE => app.browse(),
@@ -2122,6 +2160,7 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             scan_status: RefCell::new(String::new()),
             refresh_notice: Cell::new(None),
             scan_generation: Cell::new(0),
+            shell_jobs: RefCell::new(HashMap::new()),
             tree_selection: Cell::new(0),
             dark: Cell::new(true),
             background: CreateSolidBrush(DARK_BACKGROUND),

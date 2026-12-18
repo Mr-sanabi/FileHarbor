@@ -14,6 +14,8 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::RawHandle;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::mpsc;
+use std::time::Duration;
 
 type Handle = isize;
 type Com = *mut *const *const c_void;
@@ -36,7 +38,7 @@ const MAX_SHELL_COMMAND: u32 = EXPLORER_COMMAND - 1;
 const MENU_CAN_RENAME: u32 = 0x10;
 const MENU_ITEM: u32 = 0x80;
 const MENU_EXTENDED_VERBS: u32 = 0x100;
-pub const CHANGED_MESSAGE: u32 = 0x805a;
+pub const COMPLETED_MESSAGE: u32 = 0x805a;
 pub const CHANGED_EXIT: u8 = 10;
 pub const CUT_EXIT: u8 = 11;
 
@@ -136,6 +138,7 @@ extern "system" {
         data: *const c_void,
     ) -> Handle;
     fn DestroyWindow(window: Handle) -> i32;
+    fn PostMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> i32;
     fn ShowWindow(window: Handle, cmd: i32) -> i32;
     fn SetForegroundWindow(window: Handle) -> i32;
     fn GetForegroundWindow() -> Handle;
@@ -482,6 +485,7 @@ fn canonical_verb(context: &Interface, offset: usize) -> String {
 
 fn popup(
     source: Handle,
+    source_pid: u32,
     path: &Path,
     point: Point,
     extended: bool,
@@ -575,8 +579,24 @@ fn popup(
         {
             return Err(win_error());
         }
-        let command = track(owner.0, menu.0, &context, point)?;
-        if command == 0 {
+        let command = std::thread::scope(|scope| {
+            let (done, active) = mpsc::channel::<()>();
+            let menu_window = owner.0;
+            scope.spawn(move || {
+                while active.recv_timeout(Duration::from_millis(40))
+                    == Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    if window_pid(source) != source_pid {
+                        // WM_CANCELMODE closes only the open menu.
+                        PostMessageW(menu_window, 0x001f, 0, 0);
+                    }
+                }
+            });
+            let command = track(menu_window, menu.0, &context, point);
+            drop(done);
+            command
+        })?;
+        if command == 0 || window_pid(source) != source_pid {
             return Ok(0);
         }
         validate()?;
@@ -693,7 +713,7 @@ pub fn run_helper(arguments: &[OsString]) -> Result<u8, String> {
     match text(0)? {
         "open" => execute(0, path, "open").map(|()| 0),
         "reveal" => explore(path, 0).map(|()| 0),
-        "menu" => popup(source, path, point, text(7)? == "1", validate),
+        "menu" => popup(source, source_pid, path, point, text(7)? == "1", validate),
         _ => Err("Invalid Shell action".into()),
     }
 }

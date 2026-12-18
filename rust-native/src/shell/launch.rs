@@ -204,17 +204,6 @@ fn quoted(command: &mut Vec<u16>, value: &OsStr) {
     command.push(QUOTE);
 }
 
-fn notify_changed(window: Handle, generation: usize, result: Option<u32>) {
-    let Some(result) = result.filter(|&code| {
-        code == u32::from(super::CHANGED_EXIT) || code == u32::from(super::CUT_EXIT)
-    }) else {
-        return;
-    };
-    unsafe {
-        PostMessageW(window, super::CHANGED_MESSAGE, generation, result as isize);
-    }
-}
-
 pub(super) fn ordinary(
     arguments: &[OsString],
     notify: Option<(Handle, usize)>,
@@ -222,7 +211,15 @@ pub(super) fn ordinary(
     let child = spawn_ordinary(arguments)?;
     if let Some((window, generation)) = notify {
         std::thread::spawn(move || {
-            notify_changed(window, generation, child.status(u32::MAX).ok().flatten());
+            let result = child.status(u32::MAX).ok().flatten().unwrap_or_default();
+            unsafe {
+                PostMessageW(
+                    window,
+                    super::COMPLETED_MESSAGE,
+                    generation,
+                    result as isize,
+                );
+            }
         });
     }
     Ok(())
