@@ -1,6 +1,7 @@
 //! Shell actions run in a separate STA with the interactive user's permissions.
 mod browse;
 mod launch;
+pub(crate) use launch::{current_process_elevated, restart_scan_as_administrator};
 mod rename;
 
 pub use browse::Browse;

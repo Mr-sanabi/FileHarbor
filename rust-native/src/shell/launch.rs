@@ -1,8 +1,9 @@
-use super::{win_error, window_pid, Handle};
+use super::{checked, path_wide, wide, win_error, window_pid, Apartment, Handle, OleInitialize};
 use std::ffi::{c_void, OsStr, OsString};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::IntoRawHandle;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 
 #[repr(C)]
@@ -31,6 +32,30 @@ struct ProcessInfo {
     thread: Handle,
     pid: u32,
     tid: u32,
+}
+
+#[repr(C)]
+struct ExecuteInfo {
+    size: u32,
+    mask: u32,
+    window: Handle,
+    verb: *const u16,
+    file: *const u16,
+    parameters: *const u16,
+    directory: *const u16,
+    show: i32,
+    instance: Handle,
+    item: *const c_void,
+    class: *const u16,
+    class_key: Handle,
+    hot_key: u32,
+    icon_or_monitor: Handle,
+    process: Handle,
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteExW(info: *mut ExecuteInfo) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -170,12 +195,60 @@ fn is_elevated(token: Handle) -> Result<bool, String> {
     Ok(value != 0)
 }
 
-pub(super) fn check_current() -> Result<(), String> {
+pub(crate) fn current_process_elevated() -> Result<bool, String> {
     let token = token(unsafe { GetCurrentProcess() }, 8)?;
-    if is_elevated(token.0)? {
+    is_elevated(token.0)
+}
+
+pub(super) fn check_current() -> Result<(), String> {
+    if current_process_elevated()? {
         return Err("Shell actions require ordinary user permissions".into());
     }
     Ok(())
+}
+
+pub(crate) fn restart_scan_as_administrator(
+    window: Handle,
+    root: &Path,
+    reader: &str,
+) -> Result<bool, String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let executable = path_wide(&exe);
+    let verb = wide("runas");
+    let mut parameters = Vec::new();
+    for argument in [
+        OsStr::new("--mft-reader"),
+        OsStr::new(reader),
+        OsStr::new("--scan-root"),
+        root.as_os_str(),
+    ] {
+        quoted(&mut parameters, argument);
+    }
+    parameters.push(0);
+
+    checked(
+        unsafe { OleInitialize(null()) },
+        "Could not initialize the Windows Shell",
+    )?;
+    let _apartment = Apartment;
+    let mut info = ExecuteInfo {
+        size: size_of::<ExecuteInfo>() as u32,
+        mask: 0x0000_0500, // SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI
+        window,
+        verb: verb.as_ptr(),
+        file: executable.as_ptr(),
+        parameters: parameters.as_ptr(),
+        show: 1,
+        ..unsafe { zeroed() }
+    };
+    if unsafe { ShellExecuteExW(&mut info) } != 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(1223) {
+        return Ok(false); // ERROR_CANCELLED
+    }
+    Err(error.to_string())
 }
 
 fn quoted(command: &mut Vec<u16>, value: &OsStr) {

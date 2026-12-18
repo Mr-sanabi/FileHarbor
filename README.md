@@ -14,8 +14,10 @@ Windows SDK. Run from the repository root:
 .\build.ps1
 ```
 
-Open an elevated PowerShell to grant the analyzer read-only access to the
-NTFS volume:
+Launch FileHarbor from PowerShell. If the application is running with ordinary
+permissions when you choose **Scan / Refresh**, it offers to restart as
+administrator and scan the selected location. Windows may ask you to confirm
+the restart. The scanner opens the NTFS volume for read-only access.
 
 ```powershell
 .\rust-native\target\release\fileharbor-native-rust.exe

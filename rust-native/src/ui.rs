@@ -20,6 +20,7 @@ type SubclassProc = unsafe extern "system" fn(Handle, u32, usize, isize, usize, 
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
+const WM_CLOSE: u32 = 0x0010;
 const WM_SETFONT: u32 = 0x0030;
 const WM_NOTIFY: u32 = 0x004e;
 const WM_NCCREATE: u32 = 0x0081;
@@ -1048,6 +1049,21 @@ impl App {
                     return;
                 }
             };
+            if self.benchmark.is_none() {
+                match crate::shell::current_process_elevated() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.offer_elevated_scan(&root);
+                        return;
+                    }
+                    Err(error) => {
+                        self.status(&format!(
+                            "Could not check administrator permissions: {error}"
+                        ));
+                        return;
+                    }
+                }
+            }
             let cancel = Arc::new(AtomicBool::new(false));
             let worker_cancel = Arc::clone(&cancel);
             let (send_result, result) = mpsc::channel();
@@ -1111,6 +1127,28 @@ impl App {
             EnableWindow(controls.stop, 1);
             self.update_actions();
             SetFocus(controls.stop);
+        }
+    }
+
+    unsafe fn offer_elevated_scan(&self, root: &Path) {
+        let window = self.window.get();
+        let message = wide("Scanning an NTFS volume requires administrator permissions. Restart FileHarbor as administrator and scan the selected location?");
+        let title = wide("Administrator permissions required");
+        unsafe {
+            // MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2, with IDYES as the only approval.
+            if MessageBoxW(window, message.as_ptr(), title.as_ptr(), 0x124) != 6 {
+                self.status("Scan cancelled. Administrator permissions are required.");
+                return;
+            }
+            match crate::shell::restart_scan_as_administrator(window, root, self.reader) {
+                Ok(true) => {
+                    PostMessageW(window, WM_CLOSE, 0, 0);
+                }
+                Ok(false) => {
+                    self.status("Scan cancelled. Administrator permissions were not granted.")
+                }
+                Err(error) => self.status(&format!("Could not restart as administrator: {error}")),
+            }
         }
     }
 
