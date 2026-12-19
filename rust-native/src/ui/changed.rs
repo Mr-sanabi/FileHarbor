@@ -1,10 +1,11 @@
 use super::{
     c_void, scan, send, wide, App, CreateParams, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    DisplayInfo, EnableWindow, GetClientRect, GetWindowLongPtrW, Handle, IsDialogMessageW,
-    ListColumn, ListItem, LoadCursorW, Message, MessageBoxW, MoveWindow, Notification, Rect,
-    RegisterClassW, SetFocus, SetWindowLongPtrW, ShowWindow, TranslateMessage, WindowClass,
-    GWLP_USERDATA, LVM_FIRST, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_NCCREATE,
-    WM_NOTIFY, WM_SETFONT, WM_SIZE, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+    DisplayInfo, EnableWindow, GetClientRect, GetStockObject, GetWindowLongPtrW, Handle,
+    IsDialogMessageW, ListColumn, ListItem, LoadCursorW, Message, MessageBoxW, MoveWindow,
+    Notification, Rect, RegisterClassW, SetFocus, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    WindowClass, GWLP_USERDATA, LVM_FIRST, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
+    WM_NCCREATE, WM_NOTIFY, WM_SETFONT, WM_SIZE, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP,
+    WS_VISIBLE,
 };
 use std::path::PathBuf;
 use std::ptr;
@@ -119,15 +120,6 @@ impl App {
     }
 }
 
-pub(super) unsafe fn update_font(app: &App) {
-    let window = app.changed_window.get();
-    if window != 0 {
-        for id in [FILES, REVEAL, RECHECK, CLOSE] {
-            send(GetDlgItem(window, id), WM_SETFONT, app.font() as usize, 1);
-        }
-    }
-}
-
 unsafe fn create_controls(window: Handle, app: &App) -> bool {
     unsafe {
         let control = |kind, label, style, ex, id: i32| {
@@ -145,7 +137,7 @@ unsafe fn create_controls(window: Handle, app: &App) -> bool {
                 app.instance,
                 ptr::null(),
             );
-            send(handle, WM_SETFONT, app.font() as usize, 1);
+            send(handle, WM_SETFONT, GetStockObject(17) as usize, 1);
             handle
         };
         let list = control(
