@@ -48,6 +48,7 @@ const ID_TREE: usize = 105;
 const ID_STATUS: usize = 106;
 const ID_THEME: usize = 107;
 const ID_EXTENSION: usize = 108;
+const ID_EXTENSION_MENU: usize = 116;
 const ID_FILTER: usize = 109;
 const ID_IMAGES: usize = 110;
 const ID_DUPLICATES: usize = 111;
@@ -245,6 +246,18 @@ unsafe extern "system" {
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
     fn MoveWindow(window: Handle, x: i32, y: i32, width: i32, height: i32, repaint: i32) -> i32;
     fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
+    fn CreatePopupMenu() -> Handle;
+    fn AppendMenuW(menu: Handle, flags: u32, id: usize, title: *const u16) -> i32;
+    fn TrackPopupMenu(
+        menu: Handle,
+        flags: u32,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        window: Handle,
+        rect: *const Rect,
+    ) -> i32;
+    fn DestroyMenu(menu: Handle) -> i32;
     fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
     fn GetKeyState(key: i32) -> i16;
     fn InvalidateRect(window: Handle, rect: *const Rect, erase: i32) -> i32;
@@ -301,7 +314,7 @@ struct Controls {
     list: Handle,
     status: Handle,
     theme: Handle,
-    extension_label: Handle,
+    extension_menu: Handle,
     extension: Handle,
     filter: Handle,
     images: Handle,
@@ -604,6 +617,7 @@ struct App {
     style: style::Style,
     drives: Cell<[Handle; 26]>,
     drive_letter: Cell<Option<u8>>,
+    extension_choice: Cell<Option<toolbar::ExtensionChoice>>,
     table: tree_table::Table,
     images_initialized: Cell<bool>,
     icons: RefCell<HashMap<Option<Vec<u16>>, i32>>,
@@ -676,6 +690,27 @@ unsafe fn apply_system_theme(window: Handle, list: Handle, header: Handle, dark:
 }
 
 impl App {
+    unsafe fn show_popup(&self, menu: Handle, button: Handle) -> i32 {
+        let mut rect = std::mem::zeroed();
+        GetClientRect(button, &mut rect);
+        let mut point = Point {
+            x: 0,
+            y: rect.bottom,
+        };
+        ClientToScreen(button, &mut point);
+        let choice = TrackPopupMenu(
+            menu,
+            0x102,
+            point.x,
+            point.y,
+            0,
+            self.window.get(),
+            ptr::null(),
+        );
+        DestroyMenu(menu);
+        choice
+    }
+
     unsafe fn control(
         &self,
         class: &str,
@@ -715,7 +750,7 @@ impl App {
                 scan: self.button("Scan", ID_SCAN),
                 stop: self.button("Stop", ID_STOP),
                 theme: self.button("Light theme", ID_THEME),
-                extension_label: self.control("Static", "Extension", 0x200, 0, 116),
+                extension_menu: self.button("Extension ▾", ID_EXTENSION_MENU),
                 extension: self.control(
                     "Edit",
                     "",
@@ -747,9 +782,9 @@ impl App {
                 controls.list,
                 controls.status,
                 controls.theme,
-                controls.extension_label,
+                controls.extension_menu,
+                controls.extension_menu,
                 controls.extension,
-                controls.filter,
                 controls.images,
                 controls.duplicates,
                 controls.back,
@@ -762,6 +797,7 @@ impl App {
                 return false;
             }
             self.controls.set(controls);
+            ShowWindow(controls.extension, 0);
             SetWindowTextW(controls.edit, path_wide(&self.initial_path).as_ptr());
             send(
                 controls.extension,
@@ -862,7 +898,7 @@ impl App {
                 window,
                 header,
                 controls.edit,
-                controls.extension_label,
+                controls.extension_menu,
                 controls.extension,
                 controls.list,
                 controls.status,
@@ -1286,6 +1322,10 @@ impl App {
             ] {
                 EnableWindow(control, i32::from(can_search));
             }
+            EnableWindow(
+                controls.filter,
+                i32::from(can_search && self.extension_choice.get().is_some()),
+            );
             EnableWindow(controls.back, i32::from(!busy && !in_tree));
             EnableWindow(controls.reveal, i32::from(can_reveal));
             let changed = self.changed_count();
@@ -2087,9 +2127,8 @@ unsafe extern "system" fn window_proc(
                         app.dark.set(!app.dark.get());
                         app.apply_theme();
                     }
-                    ID_FILTER => app.search(SearchMode::Extension(String::from_utf16_lossy(
-                        &window_text(app.controls.get().extension),
-                    ))),
+                    ID_EXTENSION_MENU => app.extension_menu(),
+                    ID_FILTER => app.find_extension(),
                     ID_IMAGES => app.search(SearchMode::Images),
                     ID_DUPLICATES => app.search(SearchMode::Duplicates),
                     ID_COLUMNS => app.columns_menu(),
@@ -2205,6 +2244,7 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             style,
             drives: Cell::new([0; 26]),
             drive_letter: Cell::new(None),
+            extension_choice: Cell::new(None),
             table: Default::default(),
             images_initialized: Cell::new(false),
             icons: RefCell::new(HashMap::new()),
@@ -2274,9 +2314,7 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
                         continue;
                     }
                     0x0d if message.window == controls.extension => {
-                        app.search(SearchMode::Extension(String::from_utf16_lossy(
-                            &window_text(controls.extension),
-                        )));
+                        app.find_extension();
                         continue;
                     }
                     0x5d | 0x79

@@ -63,18 +63,6 @@ extern "system" {
 }
 #[link(name = "user32")]
 extern "system" {
-    fn CreatePopupMenu() -> Handle;
-    fn AppendMenuW(menu: Handle, flags: u32, id: usize, title: *const u16) -> i32;
-    fn TrackPopupMenu(
-        menu: Handle,
-        flags: u32,
-        x: i32,
-        y: i32,
-        reserved: i32,
-        window: Handle,
-        rect: *const Rect,
-    ) -> i32;
-    fn DestroyMenu(menu: Handle) -> i32;
     fn GetFocus() -> Handle;
 }
 #[link(name = "gdi32")]
@@ -184,24 +172,7 @@ impl App {
                 wide(title).as_ptr(),
             );
         }
-        let button = self.controls.get().columns;
-        let mut rect = std::mem::zeroed();
-        GetClientRect(button, &mut rect);
-        let mut point = Point {
-            x: 0,
-            y: rect.bottom,
-        };
-        ClientToScreen(button, &mut point);
-        let choice = TrackPopupMenu(
-            menu,
-            0x102,
-            point.x,
-            point.y,
-            0,
-            self.window.get(),
-            ptr::null(),
-        );
-        DestroyMenu(menu);
+        let choice = self.show_popup(menu, self.controls.get().columns);
         if (3..6).contains(&choice) && self.results.borrow().is_none() {
             self.remember_widths();
             self.table.extra.set(extra ^ (1 << choice));

@@ -133,7 +133,7 @@ impl App {
                 c.scan,
                 c.stop,
                 c.theme,
-                c.extension_label,
+                c.extension_menu,
                 c.extension,
                 c.filter,
                 c.images,

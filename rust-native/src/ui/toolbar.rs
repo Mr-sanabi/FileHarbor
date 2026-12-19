@@ -9,11 +9,96 @@ extern "system" {
     fn GetDriveTypeW(path: *const u16) -> u32;
 }
 
+const EXTENSION_PRESETS: &[&str] = &[
+    "png", "jpg", "webp", "pdf", "docx", "xlsx", "txt", "mp3", "mp4", "zip", "7z", "exe",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExtensionChoice {
+    Preset(&'static str),
+    Custom,
+}
+
 fn drive_path(index: usize) -> String {
     format!("{}:\\", (b'A' + index as u8) as char)
 }
 
 impl App {
+    pub(super) unsafe fn extension_menu(&self) {
+        let controls = self.controls.get();
+        if self.job.borrow().is_some()
+            || self.search_job.borrow().is_some()
+            || self.view.borrow().tree.is_none()
+        {
+            return;
+        }
+        let menu = CreatePopupMenu();
+        if menu == 0 {
+            return;
+        }
+        let active = self.extension_choice.get();
+        for (index, &extension) in EXTENSION_PRESETS.iter().enumerate() {
+            AppendMenuW(
+                menu,
+                if active == Some(ExtensionChoice::Preset(extension)) {
+                    8
+                } else {
+                    0
+                },
+                index + 1,
+                wide(&format!(".{extension}")).as_ptr(),
+            );
+        }
+        AppendMenuW(menu, 0x800, 0, ptr::null()); // MF_SEPARATOR
+        let custom_id = EXTENSION_PRESETS.len() + 1;
+        AppendMenuW(
+            menu,
+            if active == Some(ExtensionChoice::Custom) {
+                8
+            } else {
+                0
+            },
+            custom_id,
+            wide("Custom extension…").as_ptr(),
+        );
+
+        let choice = self.show_popup(menu, controls.extension_menu) as usize;
+        let (choice, label, custom) = if choice == custom_id {
+            (ExtensionChoice::Custom, "Custom ▾".to_owned(), true)
+        } else if let Some(&extension) = choice
+            .checked_sub(1)
+            .and_then(|index| EXTENSION_PRESETS.get(index))
+        {
+            (
+                ExtensionChoice::Preset(extension),
+                format!(".{extension} ▾"),
+                false,
+            )
+        } else {
+            return;
+        };
+
+        self.extension_choice.set(Some(choice));
+        SetWindowTextW(controls.extension_menu, wide(&label).as_ptr());
+        self.layout();
+        ShowWindow(controls.extension, if custom { 8 } else { 0 });
+        self.update_actions();
+        if custom {
+            SetFocus(controls.extension);
+        }
+    }
+
+    pub(super) unsafe fn find_extension(&self) {
+        let extension = match self.extension_choice.get() {
+            Some(ExtensionChoice::Preset(value)) => value.to_owned(),
+            Some(ExtensionChoice::Custom) => {
+                String::from_utf16_lossy(&window_text(self.controls.get().extension))
+            }
+            None => return,
+        };
+        self.search(SearchMode::Extension(extension));
+    }
+
     pub(super) unsafe fn create_drives(&self) -> bool {
         let mask = GetLogicalDrives();
         let mut drives = [0; 26];
@@ -119,15 +204,22 @@ impl App {
         x = pad;
         y += h + gap;
         let views = [(c.back, 78), (c.images, 95), (c.duplicates, 119)];
-        let filter = [(c.extension_label, 65), (c.extension, 85), (c.filter, 78)];
+        let filter = [(c.extension_menu, 106), (c.extension, 108), (c.filter, 78)];
+        let custom = self.extension_choice.get() == Some(ExtensionChoice::Custom);
+        let visible = |control| control != c.extension || custom;
         let context = [(c.columns, 94), (c.reveal, 158)];
         for group in [&views[..], &filter[..], &context[..]] {
-            let total = group.iter().map(|&(_, w)| self.px(w) + gap).sum::<i32>() - gap;
+            let total = group
+                .iter()
+                .filter(|&&(control, _)| visible(control))
+                .map(|&(_, w)| self.px(w) + gap)
+                .sum::<i32>()
+                - gap;
             if x + total > right {
                 x = pad;
                 y += h + gap;
             }
-            for &(button, dip) in group {
+            for &(button, dip) in group.iter().filter(|&&(control, _)| visible(control)) {
                 let w = self.px(dip);
                 place(button, x, y, w);
                 x += w + gap;
