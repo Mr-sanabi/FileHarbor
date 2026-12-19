@@ -480,6 +480,16 @@ impl Index {
             errors: 0,
             skipped: 0,
         };
+        if selected == self.root {
+            let mut estimate = 1usize;
+            for siblings in self.children.values() {
+                check_cancelled(cancelled)?;
+                estimate = estimate.saturating_add(siblings.entries.len());
+            }
+            // Avoid copying the large node array as a whole-volume tree grows.
+            // A failed reserve can still fall back to growing with reachable entries.
+            let _ = tree.nodes.try_reserve_exact(estimate);
+        }
         let mut state = BuildState::default();
         let mut root = Node::new(name, None, true, Some(0), Some(0));
         root.reference = selected;
