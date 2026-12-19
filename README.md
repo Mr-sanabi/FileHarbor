@@ -102,5 +102,15 @@ whole-volume reservation, the highest working set after a C: result was
 bytes. The scan output also matched the stable NTFS fixture with both IOCTL
 and raw readers.
 
+The final eight-round trial tested a candidate that allocated storage for
+conflicting names on demand. Against `1782742`, its paired C: medians were
+1,595 → 566 MB peak and 10.94 → 8.46 s to model readiness. On D: they were
+205 → 80 MB and 1.67 → 1.39 s. Across the eight rounds and the final C:
+scan, its largest ready working set was 464.6 MB, and its process peak was
+605,773,824 bytes. IOCTL and raw both matched the fixture. The committed
+build retains the preceding whole-volume reservation change, whose measured
+session peak was 600,322,048 bytes. M5 was closed by the owner with the
+strict 600,000,000-byte target still unmet.
+
 The previous Python desktop and terminal catalog are preserved in Git at
 commit `0c02a26`. Its README contains the original setup instructions.
