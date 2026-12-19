@@ -219,16 +219,94 @@ struct Siblings {
     entries: Vec<(Vec<u16>, Vec<u64>)>,
 }
 
+// Most MFT entries have no attribute list. Keep their tree metadata inline
+// and store the presence bits without reserving any size or timestamp value.
+struct IndexedRecord {
+    logical: u64,
+    allocated: u64,
+    modified: i64,
+    attributes: u32,
+    reparse_tag: u32,
+    links: u16,
+    data_flags: u16,
+    flags: u8,
+}
+
+impl IndexedRecord {
+    const DIRECTORY: u8 = 1 << 0;
+    const RESIDENT: u8 = 1 << 1;
+    const HAS_LIST: u8 = 1 << 2;
+    const LOGICAL: u8 = 1 << 3;
+    const ALLOCATED: u8 = 1 << 4;
+    const MODIFIED: u8 = 1 << 5;
+    const ATTRIBUTES: u8 = 1 << 6;
+    const REPARSE: u8 = 1 << 7;
+
+    fn new(record: &Record) -> Self {
+        let flags = (u8::from(record.directory) * Self::DIRECTORY)
+            | (u8::from(record.resident) * Self::RESIDENT)
+            | (u8::from(record.has_list) * Self::HAS_LIST)
+            | (u8::from(record.logical.is_some()) * Self::LOGICAL)
+            | (u8::from(record.allocated.is_some()) * Self::ALLOCATED)
+            | (u8::from(record.modified.is_some()) * Self::MODIFIED)
+            | (u8::from(record.attributes.is_some()) * Self::ATTRIBUTES)
+            | (u8::from(record.reparse_tag.is_some()) * Self::REPARSE);
+        Self {
+            logical: record.logical.unwrap_or_default(),
+            allocated: record.allocated.unwrap_or_default(),
+            modified: record.modified.unwrap_or_default(),
+            attributes: record.attributes.unwrap_or_default(),
+            reparse_tag: record.reparse_tag.unwrap_or_default(),
+            links: file_link_count(record),
+            data_flags: record.data_flags,
+            flags,
+        }
+    }
+
+    fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+
+    fn logical(&self) -> Option<u64> {
+        self.has(Self::LOGICAL).then_some(self.logical)
+    }
+
+    fn allocated(&self) -> Option<u64> {
+        self.has(Self::ALLOCATED).then_some(self.allocated)
+    }
+
+    fn modified(&self) -> Option<i64> {
+        self.has(Self::MODIFIED).then_some(self.modified)
+    }
+
+    fn attributes(&self) -> Option<u32> {
+        self.has(Self::ATTRIBUTES).then_some(self.attributes)
+    }
+
+    fn reparse_tag(&self) -> Option<u32> {
+        self.has(Self::REPARSE).then_some(self.reparse_tag)
+    }
+
+    fn merge_reparse(&mut self, tag: u32) {
+        self.reparse_tag = match self.reparse_tag() {
+            Some(previous) if previous != tag => 0,
+            _ => tag,
+        };
+        self.flags |= Self::REPARSE;
+    }
+}
+
 #[derive(Default)]
 struct Index {
     root: u64,
-    records: HashMap<u64, Record>,
+    records: HashMap<u64, IndexedRecord>,
+    attribute_lists: HashMap<u64, Vec<u64>>,
     extensions: HashMap<u64, Record>,
     children: HashMap<u64, Siblings>,
 }
 
 impl Index {
-    fn insert(&mut self, ordinal: u64, mut record: Record) -> Result<()> {
+    fn insert(&mut self, ordinal: u64, record: Record) -> Result<()> {
         let reference = (u64::from(record.sequence) << 48) | ordinal;
         if record.base != 0 {
             self.extensions.insert(reference, record);
@@ -237,12 +315,14 @@ impl Index {
         if ordinal == ROOT_RECORD && record.directory {
             self.root = reference;
         }
-        record.links = file_link_count(&record);
-        let names = std::mem::take(&mut record.names);
-        if ordinal >= RESERVED {
-            register_names(&mut self.children, reference, names)?;
+        let indexed = IndexedRecord::new(&record);
+        if let Some(targets) = record.extensions {
+            self.attribute_lists.insert(reference, targets);
         }
-        self.records.insert(reference, record);
+        if ordinal >= RESERVED {
+            register_names(&mut self.children, reference, record.names)?;
+        }
+        self.records.insert(reference, indexed);
         Ok(())
     }
 
@@ -255,11 +335,11 @@ impl Index {
             let base = self
                 .records
                 .get_mut(&record.base)
-                .filter(|base| base.has_list)
+                .filter(|base| base.has(IndexedRecord::HAS_LIST))
                 .ok_or("MFT extension has no matching base record")?;
-            if base
-                .extensions
-                .as_ref()
+            if self
+                .attribute_lists
+                .get(&record.base)
                 .is_some_and(|targets| !targets.contains(&reference))
             {
                 return Err("MFT extension is missing from the base attribute list".into());
@@ -272,21 +352,21 @@ impl Index {
                 register_names(&mut self.children, record.base, names)?;
             }
         }
-        for (&reference, record) in &self.records {
-            if let Some(targets) = &record.extensions {
-                check_cancelled(cancelled)?;
-                for &target in targets {
-                    if target != reference
-                        && !self
-                            .extensions
-                            .get(&target)
-                            .is_some_and(|item| item.base == reference)
-                    {
-                        return Err("MFT attribute list refers to a missing extension".into());
-                    }
+        for (&reference, targets) in &self.attribute_lists {
+            check_cancelled(cancelled)?;
+            for &target in targets {
+                if target != reference
+                    && !self
+                        .extensions
+                        .get(&target)
+                        .is_some_and(|item| item.base == reference)
+                {
+                    return Err("MFT attribute list refers to a missing extension".into());
                 }
             }
         }
+        self.attribute_lists = HashMap::new();
+        self.extensions = HashMap::new();
         Ok(())
     }
 
@@ -357,7 +437,7 @@ impl Index {
         root.set_modified(
             self.records
                 .get(&selected)
-                .and_then(|record| record.modified),
+                .and_then(IndexedRecord::modified),
         );
         state.add(&mut tree, root, false);
         let mut pending = vec![(0, selected)];
@@ -368,7 +448,7 @@ impl Index {
             if !self
                 .records
                 .get(&parent)
-                .is_some_and(|record| record.directory)
+                .is_some_and(|record| record.has(IndexedRecord::DIRECTORY))
             {
                 detached.insert(parent & INDEX_MASK);
             }
@@ -445,15 +525,17 @@ fn register_names(
     Ok(())
 }
 
-fn traversable(record: &Record) -> bool {
-    record.directory
-        && record.reparse_tag.is_none()
-        && record.attributes.is_some_and(|flags| flags & BLOCKED == 0)
+fn traversable(record: &IndexedRecord) -> bool {
+    record.has(IndexedRecord::DIRECTORY)
+        && record.reparse_tag().is_none()
+        && record
+            .attributes()
+            .is_some_and(|flags| flags & BLOCKED == 0)
 }
 
-fn parsed_metrics(record: &Record) -> Option<Metrics> {
-    let attributes = record.attributes?;
-    let logical = record.logical?;
+fn parsed_metrics(record: &IndexedRecord) -> Option<Metrics> {
+    let attributes = record.attributes()?;
+    let logical = record.logical()?;
     let mut expected = 0;
     if attributes & 0x800 != 0 {
         expected |= DATA_COMPRESSED;
@@ -461,16 +543,17 @@ fn parsed_metrics(record: &Record) -> Option<Metrics> {
     if attributes & 0x200 != 0 {
         expected |= DATA_SPARSE;
     }
+    let resident = record.has(IndexedRecord::RESIDENT);
     let allocated = if expected == 0 && record.data_flags == 0 {
         record
-            .allocated
-            .or_else(|| record.resident.then_some((logical + 7) & !7))?
-    } else if record.resident && expected == DATA_COMPRESSED && expected == record.data_flags {
+            .allocated()
+            .or_else(|| resident.then_some((logical + 7) & !7))?
+    } else if resident && expected == DATA_COMPRESSED && expected == record.data_flags {
         logical
     } else {
         return None;
     };
-    Some((logical, allocated, record.modified))
+    Some((logical, allocated, record.modified()))
 }
 
 impl Node {
@@ -556,27 +639,30 @@ impl BuildState {
     fn entry(
         &mut self,
         volume: &Volume,
-        record: &Record,
+        record: &IndexedRecord,
         reference: u64,
         name: Vec<u16>,
         parent: usize,
     ) -> Entry {
-        let flags = record.attributes.unwrap_or(0);
-        let link = record.reparse_tag.is_some() || flags & REPARSE != 0;
+        let attributes = record.attributes();
+        let flags = attributes.unwrap_or(0);
+        let reparse_tag = record.reparse_tag();
+        let directory = record.has(IndexedRecord::DIRECTORY);
+        let link = reparse_tag.is_some() || flags & REPARSE != 0;
         let blocked = link || flags & BLOCKED != 0;
-        let wof_file = !record.directory && record.reparse_tag == Some(WOF);
+        let wof_file = !directory && reparse_tag == Some(WOF);
         let wof = wof_file && flags & (BLOCKED & !REPARSE) == 0;
         let mut hardlink = false;
         let mut error = false;
         let mut skipped = false;
-        let mut modified = record.modified;
-        let (logical, allocated) = if record.directory {
-            error = record.attributes.is_none() && !blocked;
+        let mut modified = record.modified();
+        let (logical, allocated) = if directory {
+            error = attributes.is_none() && !blocked;
             skipped = error || blocked;
             (Some(0), (!skipped).then_some(0))
         } else if blocked && !wof {
             skipped = true;
-            (record.logical, None)
+            (record.logical(), None)
         } else {
             hardlink = record.links > 1;
             let metrics = if wof {
@@ -597,11 +683,11 @@ impl BuildState {
                 }
                 Err(_) => {
                     error = true;
-                    (record.logical, None)
+                    (record.logical(), None)
                 }
             }
         };
-        let mut node = Node::new(name, Some(parent), record.directory, logical, allocated);
+        let mut node = Node::new(name, Some(parent), directory, logical, allocated);
         node.reference = reference;
         // A successfully measured WOF file has the same link flag as an ordinary entry.
         node.link = link && (!wof || skipped);
@@ -621,7 +707,7 @@ impl BuildState {
     fn metrics(
         &mut self,
         volume: &Volume,
-        record: &Record,
+        record: &IndexedRecord,
         reference: u64,
         hardlink: bool,
     ) -> Result<Metrics> {
@@ -634,10 +720,10 @@ impl BuildState {
             }
         }
         let (logical, allocated, modified) = volume.metrics(reference)?;
-        if record.logical.is_some_and(|size| size != logical) {
+        if record.logical().is_some_and(|size| size != logical) {
             return Err("File size changed after MFT was read".into());
         }
-        let metrics = (logical, allocated, record.modified.or(modified));
+        let metrics = (logical, allocated, record.modified().or(modified));
         if hardlink {
             self.metric_cache.insert(reference, metrics);
         }
@@ -757,19 +843,54 @@ mod tests {
             logical: Some(17),
             ..Record::default()
         };
-        assert_eq!(parsed_metrics(&record), Some((17, 24, None)));
+        assert_eq!(
+            parsed_metrics(&IndexedRecord::new(&record)),
+            Some((17, 24, None))
+        );
         record.attributes = Some(0x800);
         record.data_flags = DATA_COMPRESSED;
-        assert_eq!(parsed_metrics(&record), Some((17, 17, None)));
+        assert_eq!(
+            parsed_metrics(&IndexedRecord::new(&record)),
+            Some((17, 17, None))
+        );
         record.resident = false;
         record.allocated = Some(4096);
-        assert_eq!(parsed_metrics(&record), None);
+        assert_eq!(parsed_metrics(&IndexedRecord::new(&record)), None);
         record.attributes = Some(0x200);
         record.data_flags = DATA_SPARSE;
-        assert_eq!(parsed_metrics(&record), None);
+        assert_eq!(parsed_metrics(&IndexedRecord::new(&record)), None);
         record.attributes = Some(0);
         record.data_flags = 0;
-        assert_eq!(parsed_metrics(&record), Some((17, 4096, None)));
+        assert_eq!(
+            parsed_metrics(&IndexedRecord::new(&record)),
+            Some((17, 4096, None))
+        );
+    }
+
+    #[test]
+    fn indexed_record_distinguishes_absence_from_present_boundary_values() {
+        let missing = IndexedRecord::new(&Record::default());
+        assert_eq!(missing.logical(), None);
+        assert_eq!(missing.allocated(), None);
+        assert_eq!(missing.modified(), None);
+        assert_eq!(missing.attributes(), None);
+        assert_eq!(missing.reparse_tag(), None);
+
+        let mut present = IndexedRecord::new(&Record {
+            logical: Some(u64::MAX),
+            allocated: Some(0),
+            modified: Some(i64::MIN),
+            attributes: Some(0),
+            reparse_tag: Some(WOF),
+            ..Record::default()
+        });
+        assert_eq!(present.logical(), Some(u64::MAX));
+        assert_eq!(present.allocated(), Some(0));
+        assert_eq!(present.modified(), Some(i64::MIN));
+        assert_eq!(present.attributes(), Some(0));
+        assert_eq!(present.reparse_tag(), Some(WOF));
+        present.merge_reparse(0xa0000003);
+        assert_eq!(present.reparse_tag(), Some(0));
     }
 
     #[test]
@@ -867,12 +988,12 @@ mod tests {
         assert!(!children.contains_key(&((3u64 << 48) | 32)));
         assert_eq!(children[&parent].names[&expected], 0);
         assert_eq!(children[&parent].entries, [(expected, vec![123])]);
-        assert!(!traversable(&Record {
+        assert!(!traversable(&IndexedRecord::new(&Record {
             directory: true,
             attributes: Some(0),
             reparse_tag: Some(0xa0000003),
             ..Record::default()
-        }));
+        })));
     }
 
     #[test]
@@ -902,7 +1023,6 @@ mod tests {
                 )
                 .unwrap();
             let record = &index.records[&((1 << 48) | ordinal)];
-            assert!(record.names.is_empty());
             assert_eq!(record.links, expected_links);
         }
     }
