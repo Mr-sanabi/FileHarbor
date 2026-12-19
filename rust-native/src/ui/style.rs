@@ -40,6 +40,7 @@ unsafe extern "system" {
 pub(super) struct Style {
     dpi: Cell<i32>,
     font: Cell<Handle>,
+    icons: Cell<Handle>,
     hovered: Cell<Handle>,
     pub(super) divider: Handle,
     pub(super) light_divider: Handle,
@@ -49,10 +50,10 @@ fn scale(dip: i32, dpi: i32) -> i32 {
     (dip as i64 * dpi as i64 + 48).div_euclid(96) as i32
 }
 
-unsafe fn create_font(dpi: i32) -> Handle {
+unsafe fn create_font(dpi: i32, face: &str, height: i32) -> Handle {
     unsafe {
         CreateFontW(
-            -scale(14, dpi),
+            -scale(height, dpi),
             0,
             0,
             0,
@@ -65,7 +66,7 @@ unsafe fn create_font(dpi: i32) -> Handle {
             0,
             5,
             0,
-            wide("Segoe UI").as_ptr(),
+            wide(face).as_ptr(),
         )
     }
 }
@@ -77,7 +78,8 @@ impl Style {
             let dpi = GetDpiForSystem() as i32;
             Self {
                 dpi: Cell::new(dpi),
-                font: Cell::new(create_font(dpi)),
+                font: Cell::new(create_font(dpi, "Segoe UI", 14)),
+                icons: Cell::new(create_font(dpi, "Segoe MDL2 Assets", 15)),
                 hovered: Cell::new(0),
                 divider: CreateSolidBrush(0x414141),
                 light_divider: CreateSolidBrush(0xdfdcd9),
@@ -88,7 +90,12 @@ impl Style {
 
 impl Drop for Style {
     fn drop(&mut self) {
-        for object in [self.font.get(), self.divider, self.light_divider] {
+        for object in [
+            self.icons.get(),
+            self.font.get(),
+            self.divider,
+            self.light_divider,
+        ] {
             unsafe { DeleteObject(object) };
         }
     }
@@ -110,7 +117,15 @@ impl App {
     pub(super) unsafe fn change_dpi(&self, dpi: i32, bounds: &Rect) {
         unsafe {
             self.style.dpi.set(dpi);
-            let old = self.style.font.replace(create_font(dpi));
+            let old = self.style.font.replace(create_font(dpi, "Segoe UI", 14));
+            DeleteObject(
+                self.style
+                    .icons
+                    .replace(create_font(dpi, "Segoe MDL2 Assets", 15)),
+            );
+            for button in self.drives.get().into_iter().filter(|&b| b != 0) {
+                send(button, WM_SETFONT, self.font() as usize, 1);
+            }
             let c = self.controls.get();
             for control in [
                 c.edit,
@@ -118,6 +133,7 @@ impl App {
                 c.scan,
                 c.stop,
                 c.theme,
+                c.extension_label,
                 c.extension,
                 c.filter,
                 c.images,
@@ -153,7 +169,7 @@ impl App {
             let pressed = item.state & 1 != 0;
             let hover = self.style.hovered.get() == item.window;
             let focused = item.state & 16 != 0 && item.state & 0x200 == 0;
-            let (fill, text) = match (dark, disabled, pressed, hover) {
+            let (mut fill, mut text) = match (dark, disabled, pressed, hover) {
                 (true, true, ..) => (DARK_SURFACE, 0x949494),
                 (true, _, true, _) => (0x584535, DARK_TEXT),
                 (true, .., true) => (0x404040, DARK_TEXT),
@@ -163,9 +179,45 @@ impl App {
                 (false, .., true) => (0xffecda, LIGHT_TEXT),
                 (false, ..) => (0xffffff, LIGHT_TEXT),
             };
+            let id = item.id as usize;
+            let active = self.active_action(id);
+            let accent = if dark { 0xffc477 } else { 0xad5900 };
+            if active {
+                fill = if dark { 0x453526 } else { 0xffe6cc };
+                text = accent;
+            } else if id == ID_SCAN && !disabled {
+                (fill, text) = match (dark, pressed, hover) {
+                    (true, true, _) => (0xf3a358, 0x21170a),
+                    (true, _, true) => (0xffd49f, 0x21170a),
+                    (true, ..) => (accent, 0x21170a),
+                    (false, true, _) => (0x703700, 0xffffff),
+                    (false, _, true) => (0xc26c07, 0xffffff),
+                    (false, ..) => (accent, 0xffffff),
+                };
+            } else if matches!(
+                id,
+                ID_THEME | ID_BACK | ID_IMAGES | ID_DUPLICATES | ID_STOP | ID_REVEAL | ID_COLUMNS
+            ) && (!hover || disabled)
+                && !pressed
+            {
+                fill = if dark {
+                    DARK_BACKGROUND
+                } else {
+                    GetSysColor(15)
+                };
+            }
             let brush = CreateSolidBrush(fill);
             FillRect(item.dc, &item.area, brush);
             DeleteObject(brush);
+            if active {
+                let line = Rect {
+                    top: item.area.bottom - self.px(2),
+                    ..item.area
+                };
+                let brush = CreateSolidBrush(accent);
+                FillRect(item.dc, &line, brush);
+                DeleteObject(brush);
+            }
             if focused {
                 let focus = CreateSolidBrush(if dark { 0xffc477 } else { 0xad5900 });
                 FrameRect(item.dc, &item.area, focus);
@@ -175,12 +227,31 @@ impl App {
             SetTextColor(item.dc, text);
             let label = window_text(item.window);
             let old = SelectObject(item.dc, self.font());
+            let mut rect = Rect { ..item.area };
+            let mut flags = 0x25;
+            if let Some(glyph) = toolbar::glyph(id) {
+                let mut extent: Rect = std::mem::zeroed();
+                DrawTextW(
+                    item.dc,
+                    label.as_ptr(),
+                    label.len() as i32,
+                    &mut extent,
+                    0x420,
+                );
+                let space = self.px(22);
+                rect.left += ((rect.right - rect.left - extent.right - space) / 2).max(0);
+                SelectObject(item.dc, self.style.icons.get());
+                DrawTextW(item.dc, &glyph, 1, &mut rect, 0x24);
+                SelectObject(item.dc, self.font());
+                rect.left += space;
+                flags = 0x24;
+            }
             DrawTextW(
                 item.dc,
                 label.as_ptr(),
                 label.len() as i32,
-                &mut item.area,
-                0x25,
+                &mut rect,
+                flags,
             );
             SelectObject(item.dc, old);
         }

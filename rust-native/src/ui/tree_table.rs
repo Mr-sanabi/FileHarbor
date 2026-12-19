@@ -216,6 +216,15 @@ impl App {
         let results = self.results.borrow();
         let tree = results.is_none();
         EnableWindow(self.controls.get().columns, tree as i32);
+        let controls = self.controls.get();
+        for button in [
+            controls.back,
+            controls.images,
+            controls.duplicates,
+            controls.filter,
+        ] {
+            InvalidateRect(button, ptr::null(), 1);
+        }
         let search = [
             ("Path", 320),
             ("Logical bytes", 140),

@@ -1,6 +1,8 @@
 mod changed;
 mod style;
+mod toolbar;
 mod tree_table;
+use toolbar::{DRIVE_BASE, DRIVE_LAST};
 const ID_COLUMNS: usize = 115;
 
 use crate::benchmark::Events;
@@ -299,6 +301,7 @@ struct Controls {
     list: Handle,
     status: Handle,
     theme: Handle,
+    extension_label: Handle,
     extension: Handle,
     filter: Handle,
     images: Handle,
@@ -516,6 +519,7 @@ enum SearchMode {
 }
 
 struct Results {
+    action: usize,
     rows: Vec<usize>,
     duplicates: Option<Arc<search::DuplicateSearch>>,
     ends: Vec<usize>,
@@ -542,6 +546,7 @@ impl Results {
             status.push_str(&format!(" ({} WOF)", search.skipped.wof));
         }
         Self {
+            action: ID_DUPLICATES,
             rows: Vec::new(),
             duplicates: Some(Arc::new(search)),
             ends,
@@ -597,6 +602,8 @@ struct App {
     background: Handle,
     surface: Handle,
     style: style::Style,
+    drives: Cell<[Handle; 26]>,
+    drive_letter: Cell<Option<u8>>,
     table: tree_table::Table,
     images_initialized: Cell<bool>,
     icons: RefCell<HashMap<Option<Vec<u16>>, i32>>,
@@ -699,12 +706,16 @@ impl App {
 
     unsafe fn create_controls(&self) -> bool {
         unsafe {
+            if !self.create_drives() {
+                return false;
+            }
             let controls = Controls {
                 edit: self.control("Edit", "", WS_TABSTOP | 0x0080, WS_EX_CLIENTEDGE, ID_PATH),
                 browse: self.button("Browse…", ID_BROWSE),
-                scan: self.button("Scan / Refresh", ID_SCAN),
+                scan: self.button("Scan", ID_SCAN),
                 stop: self.button("Stop", ID_STOP),
                 theme: self.button("Light theme", ID_THEME),
+                extension_label: self.control("Static", "Extension", 0x200, 0, 116),
                 extension: self.control(
                     "Edit",
                     "",
@@ -712,10 +723,10 @@ impl App {
                     WS_EX_CLIENTEDGE,
                     ID_EXTENSION,
                 ),
-                filter: self.button("Find extension", ID_FILTER),
+                filter: self.button("Find", ID_FILTER),
                 images: self.button("Images", ID_IMAGES),
                 duplicates: self.button("Duplicates", ID_DUPLICATES),
-                back: self.button("Tree", ID_BACK),
+                back: self.button("Files", ID_BACK),
                 reveal: self.button("Show in Explorer", ID_REVEAL),
                 columns: self.button("Columns ▾", ID_COLUMNS),
                 changed: self.button("Changed files", ID_CHANGED),
@@ -736,6 +747,7 @@ impl App {
                 controls.list,
                 controls.status,
                 controls.theme,
+                controls.extension_label,
                 controls.extension,
                 controls.filter,
                 controls.images,
@@ -795,58 +807,7 @@ impl App {
             let height = size.bottom;
             let pad = self.px(12);
             let gap = self.px(6);
-            let h = self.px(30);
-            let right = width - pad;
-            let mut x = right;
-            for (button, dip) in [
-                (controls.theme, 108),
-                (controls.stop, 58),
-                (controls.scan, 112),
-                (controls.browse, 84),
-            ] {
-                let w = self.px(dip);
-                x -= w;
-                MoveWindow(button, x, pad, w, h, 1);
-                x -= gap;
-            }
-            let inset = self.px(3);
-            MoveWindow(
-                controls.edit,
-                pad,
-                pad + inset,
-                (x - pad).max(0),
-                h - 2 * inset,
-                1,
-            );
-            let mut y = pad + h + gap;
-            x = pad;
-            for (control, dip) in [
-                (controls.extension, 146),
-                (controls.filter, 114),
-                (controls.images, 72),
-                (controls.duplicates, 94),
-                (controls.back, 56),
-                (controls.reveal, 130),
-                (controls.columns, 94),
-                (controls.changed, 176),
-            ] {
-                if control == controls.changed && self.changed_count() == 0 {
-                    continue;
-                }
-                let w = self.px(dip);
-                if x + w > right {
-                    x = pad;
-                    y += h + gap;
-                }
-                let dy = if control == controls.extension {
-                    inset
-                } else {
-                    0
-                };
-                MoveWindow(control, x, y + dy, w, h - 2 * dy, 1);
-                x += w + gap;
-            }
-            let top = y + h + self.px(10);
+            let top = self.toolbar(width);
             let bottom = height - self.px(32);
             let content = (width - 2 * pad).max(0);
             MoveWindow(controls.list, pad, top, content, (bottom - top).max(0), 1);
@@ -878,6 +839,7 @@ impl App {
             let window = self.window.get();
             let header = send(controls.list, LVM_FIRST + 31, 0, 0);
             apply_system_theme(window, controls.list, header, dark);
+            self.refresh_drives();
             let surface = if dark != 0 {
                 DARK_SURFACE
             } else {
@@ -900,6 +862,7 @@ impl App {
                 window,
                 header,
                 controls.edit,
+                controls.extension_label,
                 controls.extension,
                 controls.list,
                 controls.status,
@@ -954,6 +917,7 @@ impl App {
             match crate::shell::Browse::start(window, &self.path()) {
                 Ok(dialog) => {
                     self.folder_dialog.replace(Some(dialog));
+                    self.refresh_drives();
                     let controls = self.controls.get();
                     EnableWindow(controls.browse, 0);
                     EnableWindow(controls.scan, 0);
@@ -981,6 +945,7 @@ impl App {
         self.folder_dialog.replace(None);
         unsafe {
             KillTimer(self.window.get(), BROWSE_TIMER);
+            self.refresh_drives();
             let controls = self.controls.get();
             EnableWindow(controls.browse, 1);
             EnableWindow(controls.scan, i32::from(self.search_job.borrow().is_none()));
@@ -1103,6 +1068,7 @@ impl App {
             self.status(&format!("{} · Scanning · 0.0 s", self.reader_label()));
             EnableWindow(controls.scan, 0);
             EnableWindow(controls.edit, 0);
+            self.refresh_drives();
             EnableWindow(controls.browse, 0);
             EnableWindow(controls.stop, 1);
             self.update_actions();
@@ -1181,6 +1147,7 @@ impl App {
             KillTimer(self.window.get(), TIMER);
             EnableWindow(controls.scan, 1);
             EnableWindow(controls.edit, 1);
+            self.refresh_drives();
             EnableWindow(controls.browse, 1);
             EnableWindow(controls.stop, 0);
             let summary = format!("{} · scan {:.3} s", self.reader_label(), result.seconds);
@@ -1198,6 +1165,7 @@ impl App {
                         .map_or((0, 0), |node| (node.files, node.folders));
                     let (errors, skipped) = (tree.errors, tree.skipped);
                     self.view.borrow_mut().show(tree, job.root);
+                    self.refresh_drives();
                     self.update_rows();
                     self.select_row(0);
                     let status = format!("{summary} · {files} files · {folders} folders · {errors} errors · {skipped} skipped");
@@ -1309,7 +1277,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|tree| !tree.nodes[id].wof)
                 });
-            let can_search = !busy && in_tree && self.view.borrow().tree.is_some();
+            let can_search = !busy && self.view.borrow().tree.is_some();
             for control in [
                 controls.extension,
                 controls.filter,
@@ -1334,13 +1302,14 @@ impl App {
 
     unsafe fn search(&self, mode: SearchMode) {
         unsafe {
-            if self.job.borrow().is_some()
-                || self.search_job.borrow().is_some()
-                || self.results.borrow().is_some()
-            {
+            if self.job.borrow().is_some() || self.search_job.borrow().is_some() {
                 return;
             }
-            let index = self.selected().unwrap_or(0);
+            let index = if self.results.borrow().is_some() {
+                self.tree_selection.get()
+            } else {
+                self.selected().unwrap_or(0)
+            };
             let (tree, root, folder) = {
                 let view = self.view.borrow();
                 let Some(tree) = view.tree.as_ref() else {
@@ -1368,6 +1337,11 @@ impl App {
                     SearchMode::Images => Filter::Images,
                 };
                 search::filter(&tree, folder, filter, cancelled).map(|rows| Results {
+                    action: if matches!(mode, SearchMode::Images) {
+                        ID_IMAGES
+                    } else {
+                        ID_FILTER
+                    },
                     status: format!("{} matching files", rows.len()),
                     rows,
                     duplicates: None,
@@ -1490,6 +1464,7 @@ impl App {
                 match received {
                     Ok(results) => {
                         self.status(&format!("{} · {elapsed:.1} s", results.status));
+                        self.close_changed_window();
                         self.results.replace(Some(results));
                         self.update_columns();
                         self.update_rows();
@@ -2103,6 +2078,8 @@ unsafe extern "system" fn window_proc(
                     app.notify(lparam)
                 }
                 WM_COMMAND => match wparam & 0xffff {
+                    DRIVE_BASE..=DRIVE_LAST => app.select_drive(wparam & 0xffff),
+                    ID_PATH if wparam >> 16 == 0x300 => app.refresh_drives(),
                     ID_BROWSE => app.browse(),
                     ID_SCAN => app.start(),
                     ID_STOP => app.stop(),
@@ -2226,6 +2203,8 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             background: CreateSolidBrush(DARK_BACKGROUND),
             surface: CreateSolidBrush(DARK_SURFACE),
             style,
+            drives: Cell::new([0; 26]),
+            drive_letter: Cell::new(None),
             table: Default::default(),
             images_initialized: Cell::new(false),
             icons: RefCell::new(HashMap::new()),
