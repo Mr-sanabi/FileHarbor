@@ -250,18 +250,18 @@ impl App {
     }
 }
 
-// Segoe MDL2 Assets, always accompanied by a text label.
-pub(super) fn glyph(id: usize) -> Option<u16> {
+pub(super) fn icon(id: usize, light_on_blue: bool) -> Option<&'static [u8]> {
     Some(match id {
-        DRIVE_BASE..=DRIVE_LAST => 0xeda2,
-        ID_BROWSE => 0xe8da,
-        ID_SCAN => 0xe72c,
-        ID_STOP => 0xe71a,
-        ID_BACK => 0xe8fd,
-        ID_IMAGES => 0xeb9f,
-        ID_DUPLICATES => 0xe8c8,
-        ID_FILTER => 0xe721,
-        ID_REVEAL => 0xe8a7,
+        DRIVE_BASE..=DRIVE_LAST => include_bytes!("../../assets/icons/drive.png"),
+        ID_BROWSE => include_bytes!("../../assets/icons/folder.png"),
+        ID_SCAN if light_on_blue => include_bytes!("../../assets/icons/refresh-light.png"),
+        ID_SCAN => include_bytes!("../../assets/icons/refresh.png"),
+        ID_STOP => include_bytes!("../../assets/icons/stop.png"),
+        ID_BACK => include_bytes!("../../assets/icons/files.png"),
+        ID_IMAGES => include_bytes!("../../assets/icons/images.png"),
+        ID_DUPLICATES => include_bytes!("../../assets/icons/copies.png"),
+        ID_FILTER => include_bytes!("../../assets/icons/find.png"),
+        ID_REVEAL => include_bytes!("../../assets/icons/explorer.png"),
         _ => return None,
     })
 }

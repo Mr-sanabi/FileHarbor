@@ -93,12 +93,10 @@ fn fraction(tree: &Tree, id: usize) -> Option<f64> {
 }
 
 pub(super) fn share(tree: &Tree, id: usize) -> String {
-    let node = &tree.nodes[id];
     let Some(value) = fraction(tree, id) else {
         return "—".into();
     };
-    let approximate = node.partial || node.parent().is_some_and(|p| tree.nodes[p].partial);
-    format!("{}{:.1}%", if approximate { "~" } else { "" }, value * 100.)
+    format!("{:.1}%", value * 100.)
 }
 
 pub(super) fn bytes(value: Option<u64>, partial: bool) -> String {

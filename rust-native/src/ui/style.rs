@@ -11,6 +11,27 @@ struct MouseTracking {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(context: Handle) -> i32;
+    fn CreateIconFromResourceEx(
+        data: *const u8,
+        len: u32,
+        icon: i32,
+        version: u32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> Handle;
+    fn DrawIconEx(
+        dc: Handle,
+        x: i32,
+        y: i32,
+        icon: Handle,
+        w: i32,
+        h: i32,
+        step: u32,
+        brush: Handle,
+        flags: u32,
+    ) -> i32;
+    fn DestroyIcon(icon: Handle) -> i32;
     fn GetDpiForSystem() -> u32;
     fn SetWindowPos(hwnd: Handle, after: Handle, x: i32, y: i32, w: i32, h: i32, flags: u32)
         -> i32;
@@ -19,6 +40,13 @@ unsafe extern "system" {
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
+    fn AddFontMemResourceEx(
+        data: *const u8,
+        len: u32,
+        reserved: *mut c_void,
+        count: *mut u32,
+    ) -> Handle;
+    fn RemoveFontMemResourceEx(resource: Handle) -> i32;
     fn CreateFontW(
         height: i32,
         width: i32,
@@ -40,7 +68,8 @@ unsafe extern "system" {
 pub(super) struct Style {
     dpi: Cell<i32>,
     font: Cell<Handle>,
-    icons: Cell<Handle>,
+    font_resource: Handle,
+    icons: RefCell<HashMap<(usize, bool), Handle>>,
     hovered: Cell<Handle>,
     pub(super) divider: Handle,
     pub(super) light_divider: Handle,
@@ -50,11 +79,14 @@ fn scale(dip: i32, dpi: i32) -> i32 {
     (dip as i64 * dpi as i64 + 48).div_euclid(96) as i32
 }
 
-unsafe fn create_font(dpi: i32, face: &str, height: i32) -> Handle {
+#[used]
+static FONT_LICENSE: &[u8] = include_bytes!("../../assets/IoskeleyMono-LICENSE.txt");
+
+unsafe fn create_font(dpi: i32, resource: Handle) -> Handle {
     unsafe {
         CreateFontW(
-            -scale(height, dpi),
-            0,
+            -scale(15, dpi),
+            scale(8, dpi),
             0,
             0,
             400,
@@ -66,7 +98,12 @@ unsafe fn create_font(dpi: i32, face: &str, height: i32) -> Handle {
             0,
             5,
             0,
-            wide(face).as_ptr(),
+            wide(if resource != 0 {
+                "Ioskeley Mono"
+            } else {
+                "Segoe UI"
+            })
+            .as_ptr(),
         )
     }
 }
@@ -76,10 +113,19 @@ impl Style {
         unsafe {
             SetProcessDpiAwarenessContext(-4); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
             let dpi = GetDpiForSystem() as i32;
+            let font = include_bytes!("../../assets/IoskeleyMono-Regular.ttf");
+            let mut count = 0;
+            let resource = AddFontMemResourceEx(
+                font.as_ptr(),
+                font.len() as u32,
+                ptr::null_mut(),
+                &mut count,
+            );
             Self {
                 dpi: Cell::new(dpi),
-                font: Cell::new(create_font(dpi, "Segoe UI", 14)),
-                icons: Cell::new(create_font(dpi, "Segoe MDL2 Assets", 15)),
+                font_resource: resource,
+                font: Cell::new(create_font(dpi, resource)),
+                icons: Default::default(),
                 hovered: Cell::new(0),
                 divider: CreateSolidBrush(0x414141),
                 light_divider: CreateSolidBrush(0xdfdcd9),
@@ -90,13 +136,18 @@ impl Style {
 
 impl Drop for Style {
     fn drop(&mut self) {
-        for object in [
-            self.icons.get(),
-            self.font.get(),
-            self.divider,
-            self.light_divider,
-        ] {
+        for object in [self.font.get(), self.divider, self.light_divider] {
             unsafe { DeleteObject(object) };
+        }
+        for (_, icon) in self.icons.get_mut().drain() {
+            unsafe {
+                DestroyIcon(icon);
+            }
+        }
+        if self.font_resource != 0 {
+            unsafe {
+                RemoveFontMemResourceEx(self.font_resource);
+            }
         }
     }
 }
@@ -117,12 +168,11 @@ impl App {
     pub(super) unsafe fn change_dpi(&self, dpi: i32, bounds: &Rect) {
         unsafe {
             self.style.dpi.set(dpi);
-            let old = self.style.font.replace(create_font(dpi, "Segoe UI", 14));
-            DeleteObject(
-                self.style
-                    .icons
-                    .replace(create_font(dpi, "Segoe MDL2 Assets", 15)),
-            );
+            let old = self
+                .style
+                .font
+                .replace(create_font(dpi, self.style.font_resource));
+            changed::update_font(self);
             for button in self.drives.get().into_iter().filter(|&b| b != 0) {
                 send(button, WM_SETFONT, self.font() as usize, 1);
             }
@@ -229,7 +279,8 @@ impl App {
             let old = SelectObject(item.dc, self.font());
             let mut rect = Rect { ..item.area };
             let mut flags = 0x25;
-            if let Some(glyph) = toolbar::glyph(id) {
+            let light_on_blue = id == ID_SCAN && !dark && !disabled;
+            if let Some(png) = toolbar::icon(id, light_on_blue) {
                 let mut extent: Rect = std::mem::zeroed();
                 DrawTextW(
                     item.dc,
@@ -238,12 +289,28 @@ impl App {
                     &mut extent,
                     0x420,
                 );
-                let space = self.px(22);
+                let drive = matches!(id, DRIVE_BASE..=DRIVE_LAST);
+                let key = (if drive { DRIVE_BASE } else { id }, light_on_blue);
+                let icon = *self.style.icons.borrow_mut().entry(key).or_insert_with(|| {
+                    CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x30000, 0, 0, 0)
+                });
+                let size = self.px(if drive { 24 } else { 19 });
+                let space = size + self.px(5);
                 rect.left += ((rect.right - rect.left - extent.right - space) / 2).max(0);
-                SelectObject(item.dc, self.style.icons.get());
-                DrawTextW(item.dc, &glyph, 1, &mut rect, 0x24);
-                SelectObject(item.dc, self.font());
-                rect.left += space;
+                if icon != 0 {
+                    DrawIconEx(
+                        item.dc,
+                        rect.left,
+                        (rect.bottom + rect.top - size) / 2,
+                        icon,
+                        size,
+                        size,
+                        0,
+                        0,
+                        3,
+                    );
+                    rect.left += space;
+                }
                 flags = 0x24;
             }
             DrawTextW(
