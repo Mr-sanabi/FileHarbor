@@ -69,5 +69,38 @@ phases and peak working set. Pass `-BaselineExecutable` with the path to the
 earlier Rust executable to compare two builds in alternating order. It
 writes CSV, Markdown, and readiness events under `.cache/native-benchmarks/`.
 
+To measure repeated scans in one FileHarbor window, run this from an elevated
+PowerShell with Python 3 installed:
+
+```powershell
+python .\tools\stress-native-session.py .\rust-native\target\release\fileharbor-native-rust.exe --rounds 8
+```
+
+Each round scans C:, cancels a scan of D:, and scans D: again. The runner
+prints JSON readings one second after each result, including current and
+peak working set, private bytes, threads, handles, and GDI and USER objects.
+
+### M5.5 scan memory
+
+Each row gives paired release medians with three runs per build and volume,
+using MFT IOCTL on the same live volumes. C: contained about 1.18 million
+files and D: about 177,000. MB means 1,000,000 bytes.
+
+| Change | C: peak MB | C: model ready | D: peak MB | D: model ready |
+|---|---:|---:|---:|---:|
+| Release temporary MFT names earlier | 1,594 → 1,090 | 11.06 → 9.90 s | 204 → 141 | 1.64 → 1.52 s |
+| Move directory names into the tree | 1,089 → 1,086 | 9.60 → 9.61 s | 141 → 141 | 1.41 → 1.45 s |
+| Compact indexed metadata | 1,085 → 813 | 8.80 → 8.79 s | 137 → 106 | 1.68 → 1.30 s |
+| Single-name namespace prototype | 811 → 669 | 9.12 → 8.41 s | 109 → 94 | 1.44 → 1.40 s |
+| Store each directory name once in discovery order | 669 → 643 | 8.61 → 8.43 s | 94 → 90 | 1.39 → 1.40 s |
+| Reserve nodes before whole-volume scans | 642 → 577 | 8.12 → 7.99 s | 90 → 81 | 1.37 → 1.24 s |
+
+The single-name namespace prototype was replaced by the discovery-order
+implementation before integration. In the five-round stress run after
+whole-volume reservation, the highest working set after a C: result was
+446.1 MB and the process peak was 600,322,048 bytes. The target is 600,000,000
+bytes. The scan output also matched the stable NTFS fixture with both IOCTL
+and raw readers.
+
 The previous Python desktop and terminal catalog are preserved in Git at
 commit `0c02a26`. Its README contains the original setup instructions.
