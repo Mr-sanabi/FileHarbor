@@ -1515,6 +1515,7 @@ impl App {
             self.update_columns();
             self.update_rows();
             self.select_row(self.tree_selection.get());
+            InvalidateRect(self.controls.get().list, ptr::null(), 1);
             self.update_actions();
             self.status(&self.scan_status.borrow());
             SetFocus(self.controls.get().list);
@@ -1912,7 +1913,16 @@ impl App {
                         }
                     }
                 }
-                -101 | -115 => self.update_actions(),
+                -101 | -115 => {
+                    // LVN_ODSTATECHANGED can span many virtual rows.
+                    let index = if notification.code == -101 {
+                        (*(data as *const ListActivate)).item
+                    } else {
+                        -1
+                    };
+                    self.redraw_selection(index);
+                    self.update_actions();
+                }
                 _ => {}
             }
         }

@@ -3,7 +3,7 @@ use super::*;
 const TREE_COLUMNS: [(&str, i32); 6] = [
     ("Name", 260),
     ("Size on disk", 128),
-    ("% of parent", 192),
+    ("% of parent", 132),
     ("Logical size", 132),
     ("Files", 100),
     ("Folders", 100),
@@ -362,6 +362,29 @@ impl App {
                 .is_some_and(|tree| !tree.nodes[row.node].children.is_empty())
     }
 
+    // The native list only invalidates the columns. Our background extends
+    // through the blank space to the right, including on focus changes.
+    pub(super) unsafe fn redraw_selection(&self, index: i32) {
+        let list = self.controls.get().list;
+        let mut row: Rect = std::mem::zeroed();
+        if index < 0
+            || send(
+                list,
+                LVM_FIRST + 14,
+                index as usize,
+                &mut row as *mut Rect as isize,
+            ) == 0
+        {
+            InvalidateRect(list, ptr::null(), 0);
+            return;
+        }
+        let mut client: Rect = std::mem::zeroed();
+        GetClientRect(list, &mut client);
+        row.left = 0;
+        row.right = client.right;
+        InvalidateRect(list, &row, 0);
+    }
+
     pub(super) unsafe fn draw_rows(&self, data: isize) -> isize {
         let draw = &*(data as *const CustomDraw);
         match draw.stage {
@@ -492,21 +515,19 @@ impl App {
                 }
                 cell.left += size + self.px(6);
             } else if tree_mode && column == 2 {
-                let mid = (area.top + area.bottom) / 2;
                 let mut bar = Rect {
                     left: cell.left,
-                    right: cell.right - self.px(68),
-                    top: mid - self.px(2),
-                    bottom: mid + self.px(2),
+                    right: cell.right,
+                    top: cell.top + self.px(3),
+                    bottom: cell.bottom - self.px(3),
                 };
-                if bar.right - bar.left >= self.px(24) {
-                    fill(dc, &bar, if dark { 0x494949 } else { 0xe7e2dd });
-                    if let Some(value) = fraction(tree, id) {
-                        bar.right = bar.left
-                            + ((bar.right - bar.left) as f64 * value.clamp(0., 1.)).round() as i32;
-                        fill(dc, &bar, accent);
-                    }
+                fill(dc, &bar, if dark { 0x403b36 } else { 0xf6f1ec });
+                if let Some(value) = fraction(tree, id) {
+                    bar.right = bar.left
+                        + ((bar.right - bar.left) as f64 * value.clamp(0., 1.)).round() as i32;
+                    fill(dc, &bar, if dark { 0x925723 } else { 0xffcf97 });
                 }
+                cell.right -= self.px(6);
             }
             let text = self.text(index, column as i32);
             if cell.left < cell.right {
