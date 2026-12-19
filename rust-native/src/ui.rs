@@ -1,5 +1,7 @@
 mod changed;
 mod style;
+mod tree_table;
+const ID_COLUMNS: usize = 115;
 
 use crate::benchmark::Events;
 use crate::scan::{self, Reader, Tree};
@@ -304,6 +306,7 @@ struct Controls {
     back: Handle,
     reveal: Handle,
     changed: Handle,
+    columns: Handle,
 }
 
 struct Row {
@@ -427,39 +430,15 @@ impl View {
         let node = &tree.nodes[row.node];
         match column {
             0 => {
-                let marker = if row.expanded {
-                    "[-] "
-                } else if node.children.is_empty() {
-                    "     "
-                } else {
-                    "[+] "
-                };
-                let mut label = vec![u16::from(b' '); 4 * row.depth.min(128)];
-                label.extend(marker.encode_utf16());
-                label.extend_from_slice(&node.name);
+                let mut label = node.name.to_vec();
                 if node.hardlink_alias {
                     label.extend(" (hard link)".encode_utf16());
                 }
                 return label;
             }
-            1 => size_text(node.logical, node.partial),
-            2 => size_text(node.allocated, node.allocated_partial),
-            3 => {
-                let Some(parent) = node.parent().map(|index| &tree.nodes[index]) else {
-                    return "100.0%".encode_utf16().collect();
-                };
-                match (node.logical, parent.logical) {
-                    (Some(size), Some(total)) if total != 0 => {
-                        let prefix = if node.partial || parent.partial {
-                            "~"
-                        } else {
-                            ""
-                        };
-                        format!("{prefix}{:.1}%", 100.0 * size as f64 / total as f64)
-                    }
-                    _ => "—".to_owned(),
-                }
-            }
+            1 => tree_table::bytes(node.logical, node.partial),
+            2 => tree_table::bytes(node.allocated, node.allocated_partial),
+            3 => tree_table::share(tree, row.node),
             4 => size_text(Some(node.files), node.partial),
             5 => size_text(Some(node.folders), node.partial),
             _ => String::new(),
@@ -618,6 +597,7 @@ struct App {
     background: Handle,
     surface: Handle,
     style: style::Style,
+    table: tree_table::Table,
     images_initialized: Cell<bool>,
     icons: RefCell<HashMap<Option<Vec<u16>>, i32>>,
     reader: &'static str,
@@ -737,6 +717,7 @@ impl App {
                 duplicates: self.button("Duplicates", ID_DUPLICATES),
                 back: self.button("Tree", ID_BACK),
                 reveal: self.button("Show in Explorer", ID_REVEAL),
+                columns: self.button("Columns ▾", ID_COLUMNS),
                 changed: self.button("Changed files", ID_CHANGED),
                 list: self.control(
                     "SysListView32",
@@ -762,6 +743,7 @@ impl App {
                 controls.back,
                 controls.reveal,
                 controls.changed,
+                controls.columns,
             ]
             .contains(&0)
             {
@@ -777,37 +759,9 @@ impl App {
             );
             EnableWindow(controls.stop, 0);
             send(controls.list, 0x2005, 1, 0);
-            send(controls.list, LVM_FIRST + 54, 0, 0x10020);
-            for (index, (heading, width)) in [
-                ("Name", 400),
-                ("Logical bytes", 140),
-                ("Allocated bytes", 140),
-                ("% of parent", 100),
-                ("Files", 80),
-                ("Folders", 80),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let heading = wide(heading);
-                let column = ListColumn {
-                    mask: 0x0f,
-                    format: i32::from(index != 0),
-                    width,
-                    text: heading.as_ptr(),
-                    text_capacity: 0,
-                    subitem: index as i32,
-                };
-                if send(
-                    controls.list,
-                    LVM_FIRST + 97,
-                    index,
-                    &column as *const ListColumn as isize,
-                ) < 0
-                {
-                    return false;
-                }
-            }
+            send(controls.list, LVM_FIRST + 54, 0, 0x14420);
+            self.row_height();
+            self.update_columns();
             let header = send(controls.list, LVM_FIRST + 31, 0, 0);
             if header != 0 {
                 SetWindowSubclass(header, header_proc, 1, self as *const App as usize);
@@ -873,6 +827,7 @@ impl App {
                 (controls.duplicates, 94),
                 (controls.back, 56),
                 (controls.reveal, 130),
+                (controls.columns, 94),
                 (controls.changed, 176),
             ] {
                 if control == controls.changed && self.changed_count() == 0 {
@@ -958,6 +913,7 @@ impl App {
                 controls.back,
                 controls.reveal,
                 controls.changed,
+                controls.columns,
             ] {
                 if control != 0 {
                     InvalidateRect(control, ptr::null(), 1);
@@ -1295,7 +1251,7 @@ impl App {
         let view = self.view.borrow();
         let results = self.results.borrow();
         let Some(results) = results.as_ref() else {
-            return view.text(index, column);
+            return view.text(index, self.model_column(column as usize).unwrap_or(-1));
         };
         let (Some((id, group)), Some(tree)) = (results.row(index), view.tree.as_ref()) else {
             return Vec::new();
@@ -1373,68 +1329,6 @@ impl App {
             }
             ShowWindow(controls.changed, if changed == 0 { 0 } else { 8 });
             EnableWindow(controls.changed, i32::from(!busy && changed != 0));
-        }
-    }
-
-    unsafe fn update_columns(&self) {
-        unsafe {
-            let list = self.controls.get().list;
-            let results = self.results.borrow();
-            let headings = match results.as_ref() {
-                Some(r) if r.duplicates.is_some() => [
-                    ("Path", 0),
-                    ("Logical bytes", 140),
-                    ("Allocated bytes", 140),
-                    ("Group", 70),
-                    ("Copies", 72),
-                    ("Group allocated", 125),
-                ],
-                Some(_) => [
-                    ("Path", 0),
-                    ("Logical bytes", 140),
-                    ("Allocated bytes", 140),
-                    ("", 0),
-                    ("", 0),
-                    ("", 0),
-                ],
-                None => [
-                    ("Name", 0),
-                    ("Logical bytes", 140),
-                    ("Allocated bytes", 140),
-                    ("% of parent", 100),
-                    ("Files", 80),
-                    ("Folders", 80),
-                ],
-            };
-            let sort = if results.is_none() {
-                self.view.borrow().sort
-            } else {
-                None
-            };
-            for (index, (heading, width)) in headings.into_iter().enumerate() {
-                let title = match sort {
-                    Some((column, descending)) if index as i32 == column => {
-                        wide(&format!("{heading} {}", if descending { "▼" } else { "▲" }))
-                    }
-                    _ => wide(heading),
-                };
-                let column = ListColumn {
-                    mask: if index == 0 { 4 } else { 6 },
-                    format: 0,
-                    width,
-                    text: title.as_ptr(),
-                    text_capacity: 0,
-                    subitem: 0,
-                };
-                send(
-                    list,
-                    LVM_FIRST + 96,
-                    index,
-                    &column as *const ListColumn as isize,
-                );
-            }
-            drop(results);
-            self.layout();
         }
     }
 
@@ -1642,7 +1536,7 @@ impl App {
                 );
                 if images != 0 {
                     self.icons.borrow_mut().insert(None, info.index);
-                    send(list, LVM_FIRST + 3, 1, images);
+                    self.set_images(images);
                 }
             }
             send(list, LVM_FIRST + 47, count, 2);
@@ -1945,6 +1839,13 @@ impl App {
                 return;
             }
             match notification.code {
+                -158 => self.tip(data),
+                -2 => {
+                    let click = &*(data as *const ListActivate);
+                    if click.item >= 0 && self.arrow_hit(click.item as usize, click.point.x) {
+                        self.toggle(click.item as usize);
+                    }
+                }
                 -177 => {
                     let info = &mut *(data as *mut DisplayInfo);
                     let item = &mut info.item;
@@ -1971,7 +1872,9 @@ impl App {
                 }
                 -3 => {
                     let activate = &*(data as *const ListActivate);
-                    if activate.item >= 0 {
+                    if activate.item >= 0
+                        && !self.arrow_hit(activate.item as usize, activate.point.x)
+                    {
                         self.activate(activate.item as usize);
                     }
                 }
@@ -1992,7 +1895,10 @@ impl App {
                     let clicked = &*(data as *const ListActivate);
                     if (0..=5).contains(&clicked.subitem) && self.results.borrow().is_none() {
                         let selected_id = self.selected().and_then(|index| self.node_id(index));
-                        self.view.borrow_mut().sort(clicked.subitem);
+                        let Some(model) = self.model_column(clicked.subitem as usize) else {
+                            return;
+                        };
+                        self.view.borrow_mut().sort(model);
                         self.update_columns();
                         self.update_rows();
                         let index = self
@@ -2142,6 +2048,7 @@ unsafe extern "system" fn window_proc(
                 0x02e0 if lparam != 0 => {
                     // WM_DPICHANGED
                     app.change_dpi((wparam & 0xffff) as i32, &*(lparam as *const Rect));
+                    app.dpi_changed();
                     return 0;
                 }
                 0x0014 if app.dark.get() => {
@@ -2178,7 +2085,13 @@ unsafe extern "system" fn window_proc(
                 WM_TIMER if wparam == SEARCH_TIMER => app.poll_search(),
                 WM_TIMER if wparam == BROWSE_TIMER => app.poll_browse(),
                 crate::shell::COMPLETED_MESSAGE => app.shell_completed(wparam, lparam),
-                WM_NOTIFY if lparam != 0 => app.notify(lparam),
+                WM_NOTIFY if lparam != 0 => {
+                    let note = &*(lparam as *const Notification);
+                    if note.window == app.controls.get().list && note.code == -12 {
+                        return app.draw_rows(lparam);
+                    }
+                    app.notify(lparam)
+                }
                 WM_COMMAND => match wparam & 0xffff {
                     ID_BROWSE => app.browse(),
                     ID_SCAN => app.start(),
@@ -2192,6 +2105,7 @@ unsafe extern "system" fn window_proc(
                     ))),
                     ID_IMAGES => app.search(SearchMode::Images),
                     ID_DUPLICATES => app.search(SearchMode::Duplicates),
+                    ID_COLUMNS => app.columns_menu(),
                     ID_BACK => app.back_to_tree(),
                     ID_CHANGED => app.open_changed_window(),
                     ID_REVEAL => {
@@ -2302,6 +2216,7 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             background: CreateSolidBrush(DARK_BACKGROUND),
             surface: CreateSolidBrush(DARK_SURFACE),
             style,
+            table: Default::default(),
             images_initialized: Cell::new(false),
             icons: RefCell::new(HashMap::new()),
             reader: crate::reader_name(&reader),

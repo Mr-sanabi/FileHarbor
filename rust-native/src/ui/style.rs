@@ -125,6 +125,7 @@ impl App {
                 c.back,
                 c.reveal,
                 c.changed,
+                c.columns,
                 c.list,
                 c.status,
                 send(c.list, LVM_FIRST + 31, 0, 0),
