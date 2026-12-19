@@ -3,8 +3,9 @@
 mod record;
 mod volume;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::RandomState, HashMap, HashSet};
 use std::ffi::OsString;
+use std::hash::BuildHasher;
 use std::num::{NonZeroI64, NonZeroUsize};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -114,7 +115,7 @@ fn scan_impl(
     }
     for siblings in index.children.values_mut() {
         check_cancelled(cancelled)?;
-        siblings.names = HashMap::new();
+        siblings.by_hash = HashMap::new();
     }
     let tree_start = parse_start.map(|start| {
         let now = Instant::now();
@@ -213,10 +214,49 @@ fn valid_component(name: &[u16]) -> bool {
         && name.iter().all(|unit| !matches!(unit, 0 | 47 | 58 | 92))
 }
 
+struct ChildEntry {
+    name: Box<[u16]>,
+    reference: u64,
+    previous_with_hash: Option<NonZeroUsize>,
+}
+
 #[derive(Default)]
 struct Siblings {
-    names: HashMap<Vec<u16>, usize>,
-    entries: Vec<(Vec<u16>, Vec<u64>)>,
+    by_hash: HashMap<u64, usize>,
+    entries: Vec<ChildEntry>,
+    conflicts: HashMap<usize, Vec<u64>>,
+}
+
+impl Siblings {
+    fn find(&self, hash: u64, name: &[u16]) -> Option<usize> {
+        let mut next = self.by_hash.get(&hash).copied();
+        while let Some(index) = next {
+            let entry = &self.entries[index];
+            if entry.name.as_ref() == name {
+                return Some(index);
+            }
+            next = entry.previous_with_hash.map(|position| position.get() - 1);
+        }
+        None
+    }
+
+    fn insert(&mut self, hash: u64, name: Vec<u16>, reference: u64) {
+        if let Some(index) = self.find(hash, &name) {
+            if self.entries[index].reference != reference {
+                let alternatives = self.conflicts.entry(index).or_default();
+                if !alternatives.contains(&reference) {
+                    alternatives.push(reference);
+                }
+            }
+        } else {
+            let previous = self.by_hash.insert(hash, self.entries.len());
+            self.entries.push(ChildEntry {
+                name: name.into_boxed_slice(),
+                reference,
+                previous_with_hash: previous.and_then(|index| NonZeroUsize::new(index + 1)),
+            });
+        }
+    }
 }
 
 // Most MFT entries have no attribute list. Keep their tree metadata inline
@@ -303,6 +343,7 @@ struct Index {
     attribute_lists: HashMap<u64, Vec<u64>>,
     extensions: HashMap<u64, Record>,
     children: HashMap<u64, Siblings>,
+    name_hasher: RandomState,
 }
 
 impl Index {
@@ -320,7 +361,12 @@ impl Index {
             self.attribute_lists.insert(reference, targets);
         }
         if ordinal >= RESERVED {
-            register_names(&mut self.children, reference, record.names)?;
+            register_names(
+                &mut self.children,
+                &self.name_hasher,
+                reference,
+                record.names,
+            )?;
         }
         self.records.insert(reference, indexed);
         Ok(())
@@ -349,7 +395,7 @@ impl Index {
             }
             if record.base & INDEX_MASK >= RESERVED {
                 let names = std::mem::take(&mut record.names);
-                register_names(&mut self.children, record.base, names)?;
+                register_names(&mut self.children, &self.name_hasher, record.base, names)?;
             }
         }
         for (&reference, targets) in &self.attribute_lists {
@@ -383,32 +429,35 @@ impl Index {
                 .children
                 .get(&selected)
                 .ok_or("Selected directory is absent in MFT")?;
-            let exact = siblings.names.get(component).copied();
-            let entry = if let Some(exact) = exact {
-                &siblings.entries[exact]
+            let index = if let Some(exact) =
+                siblings.find(self.name_hasher.hash_one(component.as_slice()), component)
+            {
+                exact
             } else {
                 let mut matches = siblings
                     .entries
                     .iter()
-                    .filter(|(name, _)| case_equal(name, component));
-                let entry = matches
+                    .enumerate()
+                    .filter(|(_, entry)| case_equal(&entry.name, component));
+                let (index, _) = matches
                     .next()
                     .ok_or("Selected directory is absent in MFT")?;
                 if matches.next().is_some() {
                     return Err("Selected directory is ambiguous in MFT".into());
                 }
-                entry
+                index
             };
-            if entry.1.len() != 1 {
+            if siblings.conflicts.contains_key(&index) {
                 return Err("Selected directory has conflicting MFT references".into());
             }
-            selected = entry.1[0];
+            let entry = &siblings.entries[index];
+            selected = entry.reference;
             if !traversable(&self.records[&selected]) {
                 return Err(
                     "Selected path includes an unverified directory or reparse point".into(),
                 );
             }
-            expected_path.push(OsString::from_wide(&entry.0));
+            expected_path.push(OsString::from_wide(&entry.name));
         }
         if !traversable(&self.records[&selected]) {
             return Err("MFT scan root is not a traversable directory".into());
@@ -463,23 +512,25 @@ impl Index {
             let Some(siblings) = self.children.remove(&parent) else {
                 continue;
             };
-            for (name, references) in siblings.entries {
+            for (index, entry) in siblings.entries.into_iter().enumerate() {
                 check_cancelled(cancelled)?;
-                let reference = if references.len() == 1 {
-                    references[0]
-                } else {
+                let reference = if let Some(alternatives) = siblings.conflicts.get(&index) {
                     let mut candidate = node_path(path, &tree.nodes, id);
-                    candidate.push(OsString::from_wide(&name));
+                    candidate.push(OsString::from_wide(&entry.name));
                     match path_reference(&candidate, serial) {
-                        Ok(found) if references.contains(&found) => found,
+                        Ok(found) if found == entry.reference || alternatives.contains(&found) => {
+                            found
+                        }
                         _ => {
                             state.failed(&mut tree, id);
                             continue;
                         }
                     }
+                } else {
+                    entry.reference
                 };
                 let record = &self.records[&reference];
-                let entry = state.entry(volume, record, reference, name, id);
+                let entry = state.entry(volume, record, reference, entry.name.into_vec(), id);
                 let index = tree.nodes.len();
                 if entry.node.directory && !entry.skipped {
                     if !seen.insert(reference) {
@@ -502,6 +553,7 @@ impl Index {
 
 fn register_names(
     children: &mut HashMap<u64, Siblings>,
+    hasher: &RandomState,
     reference: u64,
     names: Vec<Name>,
 ) -> Result<()> {
@@ -509,18 +561,11 @@ fn register_names(
         if !valid_component(&name.text) {
             return Err("MFT contains an invalid path component".into());
         }
-        let siblings = children.entry(name.parent).or_default();
-        if let Some(index) = siblings.names.get(&name.text) {
-            let (_, references) = &mut siblings.entries[*index];
-            if !references.contains(&reference) {
-                references.push(reference);
-            }
-        } else {
-            siblings
-                .names
-                .insert(name.text.clone(), siblings.entries.len());
-            siblings.entries.push((name.text, vec![reference]));
-        }
+        let hash = hasher.hash_one(name.text.as_slice());
+        children
+            .entry(name.parent)
+            .or_default()
+            .insert(hash, name.text, reference);
     }
     Ok(())
 }
@@ -983,17 +1028,37 @@ mod tests {
             },
         ];
         let expected = names[1].text.clone();
-        register_names(&mut children, 123, names).unwrap();
+        register_names(&mut children, &RandomState::new(), 123, names).unwrap();
         assert_eq!(children.len(), 1);
         assert!(!children.contains_key(&((3u64 << 48) | 32)));
-        assert_eq!(children[&parent].names[&expected], 0);
-        assert_eq!(children[&parent].entries, [(expected, vec![123])]);
+        assert_eq!(children[&parent].entries.len(), 1);
+        assert_eq!(children[&parent].entries[0].name.as_ref(), expected);
+        assert_eq!(children[&parent].entries[0].reference, 123);
+        assert!(children[&parent].conflicts.is_empty());
         assert!(!traversable(&IndexedRecord::new(&Record {
             directory: true,
             attributes: Some(0),
             reparse_tag: Some(0xa0000003),
             ..Record::default()
         })));
+    }
+
+    #[test]
+    fn namespace_hash_collisions_preserve_distinct_names_and_conflicting_references() {
+        let mut siblings = Siblings::default();
+        siblings.insert(17, vec![65], 1);
+        siblings.insert(17, vec![66], 2);
+        siblings.insert(17, vec![65], 3);
+        siblings.insert(17, vec![65], 3);
+
+        assert_eq!(siblings.find(17, &[65]), Some(0));
+        assert_eq!(siblings.find(17, &[66]), Some(1));
+        assert_eq!(siblings.find(17, &[67]), None);
+        assert_eq!(siblings.entries.len(), 2);
+        assert_eq!(siblings.entries[0].reference, 1);
+        assert_eq!(siblings.entries[1].reference, 2);
+        assert_eq!(siblings.conflicts[&0], [3]);
+        assert!(!siblings.conflicts.contains_key(&1));
     }
 
     #[test]
