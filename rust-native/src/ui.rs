@@ -1,4 +1,5 @@
 mod changed;
+mod style;
 
 use crate::benchmark::Events;
 use crate::scan::{self, Reader, Tree};
@@ -55,6 +56,7 @@ const BROWSE_TIMER: usize = 3;
 const DARK_SURFACE: u32 = 0x242424;
 const DARK_BACKGROUND: u32 = 0x1b1b1b;
 const DARK_TEXT: u32 = 0xf0f0f0;
+const LIGHT_TEXT: u32 = 0x252525;
 
 #[repr(C)]
 struct Point {
@@ -248,7 +250,6 @@ unsafe extern "system" {
     fn FrameRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
     fn BeginPaint(window: Handle, paint: *mut Paint) -> Handle;
     fn EndPaint(window: Handle, paint: *const Paint) -> i32;
-    fn DrawFocusRect(dc: Handle, rect: *const Rect) -> i32;
     fn DrawTextW(dc: Handle, text: *const u16, len: i32, rect: *mut Rect, format: u32) -> i32;
     fn SendMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
     fn SetWindowTextW(window: Handle, text: *const u16) -> i32;
@@ -616,7 +617,7 @@ struct App {
     dark: Cell<bool>,
     background: Handle,
     surface: Handle,
-    button_pressed: Handle,
+    style: style::Style,
     images_initialized: Cell<bool>,
     icons: RefCell<HashMap<Option<Vec<u16>>, i32>>,
     reader: &'static str,
@@ -626,7 +627,7 @@ struct App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        for brush in [self.background, self.surface, self.button_pressed] {
+        for brush in [self.background, self.surface] {
             unsafe { DeleteObject(brush) };
         }
     }
@@ -711,7 +712,7 @@ impl App {
                 self.instance,
                 ptr::null(),
             );
-            send(control, WM_SETFONT, GetStockObject(17) as usize, 1);
+            send(control, WM_SETFONT, self.font() as usize, 1);
             control
         }
     }
@@ -741,7 +742,7 @@ impl App {
                     "SysListView32",
                     "File tree and search results",
                     WS_TABSTOP | 0x104d, // LVS_OWNERDATA | LVS_SHAREIMAGELISTS | report + single selection
-                    WS_EX_CLIENTEDGE,
+                    0,
                     ID_TREE,
                 ),
                 status: self.control("Static", "", 0x00004000, 0, ID_STATUS),
@@ -820,7 +821,11 @@ impl App {
     }
 
     unsafe fn button(&self, title: &str, id: usize) -> Handle {
-        unsafe { self.control("Button", title, WS_TABSTOP | 0x000b, 0, id) }
+        unsafe {
+            let button = self.control("Button", title, WS_TABSTOP | 0x000b, 0, id);
+            SetWindowSubclass(button, style::button_proc, 1, self as *const App as usize);
+            button
+        }
     }
 
     unsafe fn layout(&self) {
@@ -834,53 +839,72 @@ impl App {
             GetClientRect(window, &mut size);
             let width = size.right;
             let height = size.bottom;
-            let numeric_width = match self.results.borrow().as_ref() {
-                Some(r) if r.duplicates.is_some() => 547,
-                Some(_) => 280,
-                None => 540,
-            };
-            MoveWindow(controls.edit, 10, 11, (width - 374).max(80), 26, 1);
-            MoveWindow(controls.browse, (width - 358).max(96), 10, 76, 28, 1);
-            MoveWindow(controls.scan, (width - 276).max(178), 10, 98, 28, 1);
-            MoveWindow(controls.stop, (width - 172).max(282), 10, 52, 28, 1);
-            MoveWindow(controls.theme, (width - 114).max(340), 10, 104, 28, 1);
-            for (control, x, w) in [
-                (controls.extension, 10, 140),
-                (controls.filter, 156, 106),
-                (controls.images, 268, 74),
-                (controls.duplicates, 348, 90),
-                (controls.back, 444, 62),
-                (controls.reveal, 512, 122),
+            let pad = self.px(12);
+            let gap = self.px(6);
+            let h = self.px(30);
+            let right = width - pad;
+            let mut x = right;
+            for (button, dip) in [
+                (controls.theme, 108),
+                (controls.stop, 58),
+                (controls.scan, 112),
+                (controls.browse, 84),
             ] {
-                MoveWindow(control, x, 44, w, 26, 1);
+                let w = self.px(dip);
+                x -= w;
+                MoveWindow(button, x, pad, w, h, 1);
+                x -= gap;
             }
-            let extra_row = width < 824 && self.changed_count() != 0;
-            let changed_x = if extra_row { 10 } else { 640 };
-            let changed_y = if extra_row { 76 } else { 44 };
-            let list_offset = if extra_row { 32 } else { 0 };
-            MoveWindow(controls.changed, changed_x, changed_y, 172, 26, 1);
+            let inset = self.px(3);
             MoveWindow(
-                controls.list,
-                10,
-                78 + list_offset,
-                (width - 20).max(0),
-                (height - 109 - list_offset).max(0),
+                controls.edit,
+                pad,
+                pad + inset,
+                (x - pad).max(0),
+                h - 2 * inset,
                 1,
             );
-            MoveWindow(
-                controls.status,
-                10,
-                (height - 24).max(0),
-                (width - 20).max(0),
-                19,
-                1,
-            );
-            send(
-                controls.list,
-                LVM_FIRST + 30,
-                0,
-                (width - numeric_width - 24).max(160) as isize,
-            );
+            let mut y = pad + h + gap;
+            x = pad;
+            for (control, dip) in [
+                (controls.extension, 146),
+                (controls.filter, 114),
+                (controls.images, 72),
+                (controls.duplicates, 94),
+                (controls.back, 56),
+                (controls.reveal, 130),
+                (controls.changed, 176),
+            ] {
+                if control == controls.changed && self.changed_count() == 0 {
+                    continue;
+                }
+                let w = self.px(dip);
+                if x + w > right {
+                    x = pad;
+                    y += h + gap;
+                }
+                let dy = if control == controls.extension {
+                    inset
+                } else {
+                    0
+                };
+                MoveWindow(control, x, y + dy, w, h - 2 * dy, 1);
+                x += w + gap;
+            }
+            let top = y + h + self.px(10);
+            let bottom = height - self.px(32);
+            let content = (width - 2 * pad).max(0);
+            MoveWindow(controls.list, pad, top, content, (bottom - top).max(0), 1);
+            MoveWindow(controls.status, pad, bottom + gap, content, self.px(22), 1);
+            if let Some(results) = self.results.borrow().as_ref() {
+                let numeric = if results.duplicates.is_some() {
+                    547
+                } else {
+                    280
+                };
+                let name = (content - self.px(numeric + 18)).max(self.px(160));
+                send(controls.list, LVM_FIRST + 30, 0, name as isize);
+            }
         }
     }
 
@@ -904,7 +928,7 @@ impl App {
             } else {
                 GetSysColor(5)
             };
-            let text = if dark != 0 { DARK_TEXT } else { GetSysColor(8) };
+            let text = if dark != 0 { DARK_TEXT } else { LIGHT_TEXT };
             send(controls.list, LVM_FIRST + 1, 0, surface as isize);
             send(controls.list, LVM_FIRST + 36, 0, text as isize);
             send(controls.list, LVM_FIRST + 38, 0, surface as isize);
@@ -933,55 +957,11 @@ impl App {
                 controls.duplicates,
                 controls.back,
                 controls.reveal,
+                controls.changed,
             ] {
-                InvalidateRect(control, ptr::null(), 1);
-            }
-        }
-    }
-
-    unsafe fn draw_button(&self, item: &mut DrawItem) {
-        unsafe {
-            let disabled = item.state & 4 != 0;
-            let pressed = item.state & 1 != 0;
-            let (brush, color) = if self.dark.get() {
-                (
-                    if pressed {
-                        self.button_pressed
-                    } else {
-                        self.surface
-                    },
-                    if disabled { 0x888888 } else { DARK_TEXT },
-                )
-            } else {
-                (
-                    GetSysColorBrush(if pressed { 20 } else { 15 }),
-                    GetSysColor(if disabled { 17 } else { 18 }),
-                )
-            };
-            FillRect(item.dc, &item.area, brush);
-            FrameRect(
-                item.dc,
-                &item.area,
-                if self.dark.get() {
-                    self.button_pressed
-                } else {
-                    GetSysColorBrush(16)
-                },
-            );
-            SetBkMode(item.dc, 1);
-            SetTextColor(item.dc, color);
-            let label = window_text(item.window);
-            let font = SelectObject(item.dc, GetStockObject(17));
-            DrawTextW(
-                item.dc,
-                label.as_ptr(),
-                label.len() as i32,
-                &mut item.area,
-                0x25,
-            );
-            SelectObject(item.dc, font);
-            if item.state & 16 != 0 && item.state & 0x200 == 0 {
-                DrawFocusRect(item.dc, &item.area);
+                if control != 0 {
+                    InvalidateRect(control, ptr::null(), 1);
+                }
             }
         }
     }
@@ -2037,15 +2017,32 @@ unsafe fn paint_header(app: &App, header: Handle, dc: Handle) {
     unsafe {
         let mut bounds: Rect = std::mem::zeroed();
         GetClientRect(header, &mut bounds);
-        FillRect(dc, &bounds, app.surface);
+        let surface = if app.dark.get() {
+            app.surface
+        } else {
+            GetSysColorBrush(5)
+        };
+        let divider = if app.dark.get() {
+            app.style.divider
+        } else {
+            app.style.light_divider
+        };
+        FillRect(dc, &bounds, surface);
         SetBkMode(dc, 1);
-        SetTextColor(dc, DARK_TEXT);
-        let font = SelectObject(dc, GetStockObject(17));
+        SetTextColor(
+            dc,
+            if app.dark.get() {
+                DARK_TEXT
+            } else {
+                LIGHT_TEXT
+            },
+        );
+        let font = SelectObject(dc, app.font());
         let list = app.controls.get().list;
         for index in 0..6 {
             let mut rect: Rect = std::mem::zeroed();
             if send(header, 0x1207, index, &mut rect as *mut Rect as isize) == 0
-                || rect.right - rect.left < 4
+                || rect.right - rect.left < app.px(4)
             {
                 continue;
             }
@@ -2066,14 +2063,14 @@ unsafe fn paint_header(app: &App, header: Handle, dc: Handle) {
             ) != 0
             {
                 let edge = Rect {
-                    left: rect.right - 1,
-                    top: rect.top,
+                    left: rect.right - app.px(1),
+                    top: rect.top + app.px(4),
                     right: rect.right,
-                    bottom: rect.bottom,
+                    bottom: rect.bottom - app.px(4),
                 };
-                FillRect(dc, &edge, app.button_pressed);
-                rect.left += 6;
-                rect.right -= 6;
+                FillRect(dc, &edge, divider);
+                rect.left += app.px(8);
+                rect.right -= app.px(8);
                 DrawTextW(
                     dc,
                     text.as_ptr(),
@@ -2083,8 +2080,8 @@ unsafe fn paint_header(app: &App, header: Handle, dc: Handle) {
                 );
             }
         }
-        bounds.top = bounds.bottom - 1;
-        FillRect(dc, &bounds, app.button_pressed);
+        bounds.top = bounds.bottom - app.px(1);
+        FillRect(dc, &bounds, divider);
         SelectObject(dc, font);
     }
 }
@@ -2101,7 +2098,7 @@ unsafe extern "system" fn header_proc(
         let app = &*(data as *const App);
         if message == 0x0082 {
             RemoveWindowSubclass(window, header_proc, id);
-        } else if app.dark.get() {
+        } else {
             match message {
                 0x0014 => return 1, // WM_ERASEBKGND
                 0x000f => {
@@ -2142,6 +2139,11 @@ unsafe extern "system" fn window_proc(
             match message {
                 WM_CREATE => return if app.create_controls() { 0 } else { -1 },
                 WM_SIZE => app.layout(),
+                0x02e0 if lparam != 0 => {
+                    // WM_DPICHANGED
+                    app.change_dpi((wparam & 0xffff) as i32, &*(lparam as *const Rect));
+                    return 0;
+                }
                 0x0014 if app.dark.get() => {
                     let mut area = Rect {
                         left: 0,
@@ -2155,8 +2157,8 @@ unsafe extern "system" fn window_proc(
                 0x0024 => {
                     // MINMAXINFO stores the minimum track size as its fourth POINT.
                     let minimum = &mut *(lparam as *mut Point).add(3);
-                    minimum.x = 660;
-                    minimum.y = 260;
+                    minimum.x = app.px(640);
+                    minimum.y = app.px(300);
                 }
                 0x002b if lparam != 0 => {
                     app.draw_button(&mut *(lparam as *mut DrawItem));
@@ -2244,6 +2246,7 @@ pub fn attach_error_console() {
 
 pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> Result<(), String> {
     unsafe {
+        let style = style::Style::new();
         let controls = CommonControls {
             size: size_of::<CommonControls>() as u32,
             classes: 1,
@@ -2298,7 +2301,7 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             dark: Cell::new(true),
             background: CreateSolidBrush(DARK_BACKGROUND),
             surface: CreateSolidBrush(DARK_SURFACE),
-            button_pressed: CreateSolidBrush(0x3f3f3f),
+            style,
             images_initialized: Cell::new(false),
             icons: RefCell::new(HashMap::new()),
             reader: crate::reader_name(&reader),
@@ -2312,8 +2315,8 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             0x00cf0000,
             i32::MIN,
             i32::MIN,
-            935,
-            620,
+            app.px(990),
+            app.px(620),
             0,
             0,
             instance,
