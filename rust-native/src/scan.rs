@@ -112,6 +112,10 @@ fn scan_impl(
     if !components.is_empty() {
         verify_scan_root(&path, &expected_path, geometry.serial, selected)?;
     }
+    for siblings in index.children.values_mut() {
+        check_cancelled(cancelled)?;
+        siblings.names = HashMap::new();
+    }
     let tree_start = parse_start.map(|start| {
         let now = Instant::now();
         let stages = stages.as_mut().expect("stage timings are enabled");
@@ -126,6 +130,7 @@ fn scan_impl(
         .collect();
     let (mut tree, mut state) =
         index.tree(&path, name, selected, geometry.serial, &volume, cancelled)?;
+    drop(index);
     let aggregation_start = tree_start.map(|start| {
         let now = Instant::now();
         stages.as_mut().expect("stage timings are enabled").tree = now - start;
@@ -224,7 +229,7 @@ struct Index {
 }
 
 impl Index {
-    fn insert(&mut self, ordinal: u64, record: Record) -> Result<()> {
+    fn insert(&mut self, ordinal: u64, mut record: Record) -> Result<()> {
         let reference = (u64::from(record.sequence) << 48) | ordinal;
         if record.base != 0 {
             self.extensions.insert(reference, record);
@@ -233,8 +238,10 @@ impl Index {
         if ordinal == ROOT_RECORD && record.directory {
             self.root = reference;
         }
+        record.links = file_link_count(&record);
+        let names = std::mem::take(&mut record.names);
         if ordinal >= RESERVED {
-            register_names(&mut self.children, reference, &record.names)?;
+            register_names(&mut self.children, reference, names)?;
         }
         self.records.insert(reference, record);
         Ok(())
@@ -244,7 +251,7 @@ impl Index {
         if self.root == 0 {
             return Err("MFT volume root is missing".into());
         }
-        for (&reference, record) in &self.extensions {
+        for (&reference, record) in &mut self.extensions {
             check_cancelled(cancelled)?;
             let base = self
                 .records
@@ -262,7 +269,8 @@ impl Index {
                 base.merge_reparse(tag);
             }
             if record.base & INDEX_MASK >= RESERVED {
-                register_names(&mut self.children, record.base, &record.names)?;
+                let names = std::mem::take(&mut record.names);
+                register_names(&mut self.children, record.base, names)?;
             }
         }
         for (&reference, record) in &self.records {
@@ -416,9 +424,9 @@ impl Index {
 fn register_names(
     children: &mut HashMap<u64, Siblings>,
     reference: u64,
-    names: &[Name],
+    names: Vec<Name>,
 ) -> Result<()> {
-    for name in names.iter().filter(|name| name.namespace != 2) {
+    for name in names.into_iter().filter(|name| name.namespace != 2) {
         if !valid_component(&name.text) {
             return Err("MFT contains an invalid path component".into());
         }
@@ -432,7 +440,7 @@ fn register_names(
             siblings
                 .names
                 .insert(name.text.clone(), siblings.entries.len());
-            siblings.entries.push((name.text.clone(), vec![reference]));
+            siblings.entries.push((name.text, vec![reference]));
         }
     }
     Ok(())
@@ -571,7 +579,7 @@ impl BuildState {
             skipped = true;
             (record.logical, None)
         } else {
-            hardlink = is_hardlink(record);
+            hardlink = record.links > 1;
             let metrics = if wof {
                 volume.metrics(reference)
             } else {
@@ -696,16 +704,16 @@ impl BuildState {
     }
 }
 
-fn is_hardlink(record: &Record) -> bool {
-    let mut links = usize::from(record.links);
-    if links > 1 && !record.has_list && links == record.names.len() {
+fn file_link_count(record: &Record) -> u16 {
+    let mut links = record.links;
+    if links > 1 && !record.has_list && usize::from(links) == record.names.len() {
         links -= record
             .names
             .iter()
             .filter(|name| name.namespace == 2)
-            .count();
+            .count() as u16;
     }
-    links > 1
+    links
 }
 
 pub(crate) fn node_path(root: &Path, nodes: &[Node], mut id: usize) -> PathBuf {
@@ -837,7 +845,7 @@ mod tests {
     fn namespace_registration_ignores_dos_and_matches_full_parent_reference() {
         let parent = (2u64 << 48) | 32;
         let mut children = HashMap::new();
-        let names = [
+        let names = vec![
             Name {
                 parent,
                 namespace: 2,
@@ -854,20 +862,50 @@ mod tests {
                 text: "Żółć-💾".encode_utf16().collect(),
             },
         ];
-        register_names(&mut children, 123, &names).unwrap();
+        let expected = names[1].text.clone();
+        register_names(&mut children, 123, names).unwrap();
         assert_eq!(children.len(), 1);
         assert!(!children.contains_key(&((3u64 << 48) | 32)));
-        assert_eq!(
-            children[&parent].entries,
-            [(names[1].text.clone(), vec![123])]
-        );
-        assert_eq!(children[&parent].names[&names[1].text], 0);
+        assert_eq!(children[&parent].names[&expected], 0);
+        assert_eq!(children[&parent].entries, [(expected, vec![123])]);
         assert!(!traversable(&Record {
             directory: true,
             attributes: Some(0),
             reparse_tag: Some(0xa0000003),
             ..Record::default()
         }));
+    }
+
+    #[test]
+    fn index_preserves_hardlink_count_when_releasing_parsed_names() {
+        let parent = (1 << 48) | ROOT_RECORD;
+        let mut index = Index::default();
+        for (offset, has_list, expected_links) in [(0, false, 1), (1, true, 2)] {
+            let ordinal = RESERVED + offset;
+            let names = [(2, "LONG~1"), (1, "long filename")]
+                .into_iter()
+                .map(|(namespace, text)| Name {
+                    parent,
+                    namespace,
+                    text: text.encode_utf16().collect(),
+                })
+                .collect();
+            index
+                .insert(
+                    ordinal,
+                    Record {
+                        sequence: 1,
+                        links: 2,
+                        names,
+                        has_list,
+                        ..Record::default()
+                    },
+                )
+                .unwrap();
+            let record = &index.records[&((1 << 48) | ordinal)];
+            assert!(record.names.is_empty());
+            assert_eq!(record.links, expected_links);
+        }
     }
 
     #[test]
