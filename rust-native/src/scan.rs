@@ -130,7 +130,6 @@ fn scan_impl(
         .collect();
     let (mut tree, mut state) =
         index.tree(&path, name, selected, geometry.serial, &volume, cancelled)?;
-    drop(index);
     let aggregation_start = tree_start.map(|start| {
         let now = Instant::now();
         stages.as_mut().expect("stage timings are enabled").tree = now - start;
@@ -338,7 +337,7 @@ impl Index {
     }
 
     fn tree(
-        &self,
+        mut self,
         path: &Path,
         name: Vec<u16>,
         selected: u64,
@@ -381,16 +380,16 @@ impl Index {
             {
                 state.failed(&mut tree, id);
             }
-            let Some(siblings) = self.children.get(&parent) else {
+            let Some(siblings) = self.children.remove(&parent) else {
                 continue;
             };
-            for (name, references) in &siblings.entries {
+            for (name, references) in siblings.entries {
                 check_cancelled(cancelled)?;
                 let reference = if references.len() == 1 {
                     references[0]
                 } else {
                     let mut candidate = node_path(path, &tree.nodes, id);
-                    candidate.push(OsString::from_wide(name));
+                    candidate.push(OsString::from_wide(&name));
                     match path_reference(&candidate, serial) {
                         Ok(found) if references.contains(&found) => found,
                         _ => {
@@ -400,7 +399,7 @@ impl Index {
                     }
                 };
                 let record = &self.records[&reference];
-                let entry = state.entry(volume, record, reference, name.clone(), id);
+                let entry = state.entry(volume, record, reference, name, id);
                 let index = tree.nodes.len();
                 if entry.node.directory && !entry.skipped {
                     if !seen.insert(reference) {
