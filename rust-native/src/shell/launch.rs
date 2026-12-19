@@ -251,6 +251,24 @@ pub(crate) fn restart_scan_as_administrator(
     Err(error.to_string())
 }
 
+pub(super) fn show_properties(window: Handle, item: *const c_void) -> Result<(), String> {
+    let verb = wide("properties");
+    let mut info = ExecuteInfo {
+        size: size_of::<ExecuteInfo>() as u32,
+        mask: 0x0000_050c, // SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_INVOKEIDLIST
+        window,
+        verb: verb.as_ptr(),
+        item,
+        show: 1,
+        ..unsafe { zeroed() }
+    };
+    if unsafe { ShellExecuteExW(&mut info) } != 0 {
+        Ok(())
+    } else {
+        Err(win_error())
+    }
+}
+
 fn quoted(command: &mut Vec<u16>, value: &OsStr) {
     const SLASH: u16 = b'\\' as u16;
     const QUOTE: u16 = b'"' as u16;

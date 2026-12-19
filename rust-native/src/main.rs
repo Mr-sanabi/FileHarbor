@@ -5,6 +5,7 @@ mod scan;
 mod search;
 mod shell;
 mod ui;
+mod windows_path;
 
 use scan::{Node, Reader, Tree};
 use std::ffi::OsString;

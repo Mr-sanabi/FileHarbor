@@ -16,7 +16,7 @@ use std::os::windows::io::RawHandle;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Handle = isize;
 type Com = *mut *const *const c_void;
@@ -143,6 +143,9 @@ extern "system" {
     fn ShowWindow(window: Handle, cmd: i32) -> i32;
     fn SetForegroundWindow(window: Handle) -> i32;
     fn GetForegroundWindow() -> Handle;
+    fn EnumWindows(callback: unsafe extern "system" fn(Handle, isize) -> i32, data: isize) -> i32;
+    fn IsWindowVisible(window: Handle) -> i32;
+    fn GetClassNameW(window: Handle, name: *mut u16, count: i32) -> i32;
     fn GetWindowThreadProcessId(window: Handle, pid: *mut u32) -> u32;
     fn GetWindowDpiAwarenessContext(window: Handle) -> Handle;
     fn SetThreadDpiAwarenessContext(context: Handle) -> Handle;
@@ -196,13 +199,16 @@ fn window_pid(window: Handle) -> u32 {
 }
 
 fn identity(path: &Path) -> Result<(u64, u64), String> {
+    let path = crate::windows_path::extended(path).map_err(|error| error.to_string())?;
     let file = std::fs::OpenOptions::new()
         .access_mode(0x80)
         .share_mode(7)
         // BACKUP_SEMANTICS | OPEN_REPARSE_POINT | OPEN_NO_RECALL
         .custom_flags(0x0230_0000)
-        .open(path)
+        .open(&path)
         .map_err(|error| error.to_string())?;
+    crate::windows_path::verify(&file, &path)
+        .map_err(|error| format!("Verify the selected path and refresh the scan. {error}"))?;
     let mut info: FileInfo = unsafe { zeroed() };
     if unsafe {
         GetFileInformationByHandleEx(
@@ -442,6 +448,36 @@ fn execute(owner: Handle, path: &Path, verb: &str) -> Result<(), String> {
         .ok_or_else(|| format!("Windows could not {verb} the selected item (code {result})"))
 }
 
+unsafe extern "system" fn find_property_sheet(window: Handle, found: isize) -> i32 {
+    if window_pid(window) == std::process::id() && unsafe { IsWindowVisible(window) } != 0 {
+        let mut name = [0; 8];
+        let len = unsafe { GetClassNameW(window, name.as_mut_ptr(), name.len() as i32) };
+        if len == 6 && name[..6].iter().copied().eq("#32770".encode_utf16()) {
+            unsafe { *(found as *mut bool) = true };
+            return 0;
+        }
+    }
+    1
+}
+
+fn show_properties(owner: Handle, item: &Item) -> Result<u8, String> {
+    launch::show_properties(owner, item.0)?;
+    // Shell can create its property sheet on a worker thread after returning.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut displayed = false;
+    loop {
+        crate::ui::dispatch_pending_messages();
+        let mut visible = false;
+        unsafe { EnumWindows(find_property_sheet, (&mut visible as *mut bool) as isize) };
+        if visible {
+            displayed = true;
+        } else if displayed || Instant::now() >= deadline {
+            return Ok(0);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
 fn canonical_verb(context: &Interface, offset: usize) -> String {
     let mut name = [0u16; 128];
     unsafe {
@@ -609,6 +645,9 @@ fn popup(
         }
         let offset = (command - 1) as usize;
         let verb = canonical_verb(&context, offset);
+        if verb == "properties" {
+            return show_properties(owner.0, &item);
+        }
         if verb == "rename" {
             let name = path
                 .file_name()
@@ -654,10 +693,11 @@ fn popup(
         invoke.point = point;
         let call: unsafe extern "system" fn(Com, *const InvokeInfo) -> i32 =
             std::mem::transmute(*(*context.0).add(4));
-        checked(
-            call(context.0, &invoke),
-            "Windows could not run the selected command",
-        )?;
+        let outcome = call(context.0, &invoke);
+        if outcome == 0x800704c7u32 as i32 {
+            return Ok(0); // HRESULT_FROM_WIN32(ERROR_CANCELLED)
+        }
+        checked(outcome, "Windows could not run the selected command")?;
         if window_pid(GetClipboardOwner()) == std::process::id() {
             checked(
                 OleFlushClipboard(),

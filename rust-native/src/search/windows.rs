@@ -2,10 +2,9 @@ use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{size_of, MaybeUninit};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, RawHandle};
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::Path;
 use std::ptr::null_mut;
 
 const DIRECTORY: u32 = 0x10;
@@ -24,14 +23,6 @@ extern "system" {
         class: i32,
         info: *mut c_void,
         len: u32,
-    ) -> i32;
-    fn GetFinalPathNameByHandleW(file: RawHandle, path: *mut u16, len: u32, flags: u32) -> u32;
-    fn CompareStringOrdinal(
-        first: *const u16,
-        first_len: i32,
-        second: *const u16,
-        second_len: i32,
-        ignore_case: i32,
     ) -> i32;
 }
 
@@ -84,87 +75,103 @@ struct CompressionInfo {
     reserved: [u8; 3],
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(C)]
 pub(super) struct FileIdentity {
     serial: u64,
     id: [u8; 16],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ContentStamp {
+    pub size: u64,
+    pub allocated: Option<u64>,
+    pub identity: FileIdentity,
+    links: u32,
+    created: i64,
+    modified: i64,
+    changed: i64,
+    attributes: u32,
+}
+
+impl ContentStamp {
+    pub fn matches_snapshot(self, size: u64, modified: Option<i64>) -> bool {
+        self.size == size
+            && modified.is_none_or(|expected| {
+                self.modified != 0 && self.modified / 10_000 - 11_644_473_600_000 == expected
+            })
+    }
+
+    pub fn hardlink_identity(self) -> Option<FileIdentity> {
+        (self.links > 1).then_some(self.identity)
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct Content {
     pub file: File,
-    pub identity: Option<FileIdentity>,
-    pub allocated: Option<u64>,
-    before: BasicInfo,
+    pub stamp: ContentStamp,
 }
 
 impl Content {
-    pub fn open(
-        path: &Path,
-        size: u64,
-        modified: Option<i64>,
-        snapshot: Option<(u64, u64)>,
-    ) -> io::Result<Self> {
-        let expected = extended(path)?;
+    pub fn open(path: &Path, snapshot: Option<(u64, u64)>) -> io::Result<Self> {
+        let expected = crate::windows_path::extended(path)?;
         let file = OpenOptions::new()
             .read(true)
             .share_mode(SHARE_READ)
             .custom_flags(OPEN_REPARSE_POINT | OPEN_NO_RECALL)
             .open(&expected)?;
-        let before = basic_info(&file)?;
-        // SAFETY: FileStandardInfo (class 1) writes a FILE_STANDARD_INFO.
-        let standard: StandardInfo = unsafe { info(&file, 1)? };
-        if before.attributes & (DIRECTORY | REPARSE | OFFLINE_OR_RECALL) != 0
-            || standard.directory != 0
-            || standard.delete_pending != 0
-            || u64::try_from(standard.logical).ok() != Some(size)
-            || modified.is_some_and(|expected| {
-                before.modified == 0 || before.modified / 10_000 - 11_644_473_600_000 != expected
-            })
-        {
-            return Err(io::Error::other(
-                "File changed since the scan or is unavailable",
-            ));
-        }
         // Reject ancestor junction changes before reading any file data.
-        verify_path(&file, &expected)?;
-        let identity: Option<FileIdentity> = if standard.links > 1 || snapshot.is_some() {
-            // SAFETY: FileIdInfo (class 18) writes a FILE_ID_INFO.
-            Some(unsafe { info(&file, 18)? })
-        } else {
-            None
-        };
+        crate::windows_path::verify(&file, &expected)?;
+        let stamp = content_stamp(&file)?;
         if let Some((serial, reference)) = snapshot {
             let mut id = [0; 16];
             id[..8].copy_from_slice(&reference.to_le_bytes());
-            if identity != Some(FileIdentity { serial, id }) {
+            if stamp.identity != (FileIdentity { serial, id }) {
                 return Err(io::Error::other("File identity changed since the scan"));
             }
         }
-        let allocated = if before.attributes & COMPRESSED_OR_SPARSE != 0 {
-            // SAFETY: FileCompressionInfo (class 8) writes a FILE_COMPRESSION_INFO.
-            unsafe { info::<CompressionInfo>(&file, 8) }
-                .ok()
-                .map(|value| value.allocated)
-        } else {
-            Some(standard.allocated)
-        }
-        .and_then(|bytes| u64::try_from(bytes).ok());
-        Ok(Self {
-            file,
-            identity: identity.filter(|_| standard.links > 1),
-            allocated,
-            before,
-        })
+        Ok(Self { file, stamp })
     }
 
-    pub fn verify_unchanged(&self) -> io::Result<()> {
-        let after = basic_info(&self.file)?;
-        if after.modified != self.before.modified || after.changed != self.before.changed {
-            return Err(io::Error::other("File changed while being read"));
-        }
-        Ok(())
+    pub fn current_stamp(&self) -> io::Result<ContentStamp> {
+        content_stamp(&self.file)
     }
+}
+
+fn content_stamp(file: &File) -> io::Result<ContentStamp> {
+    let basic = basic_info(file)?;
+    // SAFETY: FileStandardInfo (class 1) writes a FILE_STANDARD_INFO.
+    let standard: StandardInfo = unsafe { info(file, 1)? };
+    if basic.attributes & (DIRECTORY | REPARSE | OFFLINE_OR_RECALL) != 0
+        || standard.directory != 0
+        || standard.delete_pending != 0
+    {
+        return Err(io::Error::other("File is unavailable for content search"));
+    }
+    let size = u64::try_from(standard.logical)
+        .map_err(|_| io::Error::other("File size is unavailable"))?;
+    // SAFETY: FileIdInfo (class 18) writes a FILE_ID_INFO.
+    let identity = unsafe { info(file, 18)? };
+    let allocated = if basic.attributes & COMPRESSED_OR_SPARSE != 0 {
+        // SAFETY: FileCompressionInfo (class 8) writes a FILE_COMPRESSION_INFO.
+        unsafe { info::<CompressionInfo>(file, 8) }
+            .ok()
+            .map(|value| value.allocated)
+    } else {
+        Some(standard.allocated)
+    }
+    .and_then(|bytes| u64::try_from(bytes).ok());
+    Ok(ContentStamp {
+        size,
+        allocated,
+        identity,
+        links: standard.links,
+        created: basic.created,
+        modified: basic.modified,
+        changed: basic.changed,
+        attributes: basic.attributes,
+    })
 }
 
 fn basic_info(file: &File) -> io::Result<BasicInfo> {
@@ -187,63 +194,6 @@ unsafe fn info<T>(file: &File, class: i32) -> io::Result<T> {
         return Err(io::Error::last_os_error());
     }
     Ok(unsafe { value.assume_init() })
-}
-
-fn extended(path: &Path) -> io::Result<PathBuf> {
-    match path.components().next() {
-        Some(Component::Prefix(prefix)) if path.is_absolute() => match prefix.kind() {
-            Prefix::VerbatimDisk(_) => return Ok(path.to_path_buf()),
-            Prefix::Disk(_) => {
-                let units: Vec<_> = "\\\\?\\"
-                    .encode_utf16()
-                    .chain(path.as_os_str().encode_wide())
-                    .collect();
-                return Ok(PathBuf::from(std::ffi::OsString::from_wide(&units)));
-            }
-            _ => {}
-        },
-        _ => {}
-    }
-    Err(io::Error::other("Expected an absolute local-drive path"))
-}
-
-fn verify_path(file: &File, expected: &Path) -> io::Result<()> {
-    let expected: Vec<_> = expected.as_os_str().encode_wide().collect();
-    let mut actual = vec![0u16; 260.max(expected.len() + 1)];
-    let final_length = |buffer: &mut [u16]| {
-        // The buffer is writable for exactly the requested number of UTF-16 units.
-        (unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-                0,
-            )
-        }) as usize
-    };
-    let mut count = final_length(&mut actual);
-    if count >= actual.len() {
-        actual.resize(count, 0);
-        count = final_length(&mut actual);
-    }
-    if count == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // The paths come from Win32 local paths, with lengths bounded by the UTF-16 path limit.
-    if count >= actual.len()
-        || unsafe {
-            CompareStringOrdinal(
-                actual.as_ptr(),
-                count as i32,
-                expected.as_ptr(),
-                expected.len() as i32,
-                1,
-            )
-        } != 2
-    {
-        return Err(io::Error::other("File location changed since the scan"));
-    }
-    Ok(())
 }
 
 pub(super) struct Sha256(RawHandle);

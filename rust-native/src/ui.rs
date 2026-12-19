@@ -1,3 +1,5 @@
+mod changed;
+
 use crate::benchmark::Events;
 use crate::scan::{self, Reader, Tree};
 use crate::search::{self, Filter};
@@ -46,6 +48,7 @@ const ID_IMAGES: usize = 110;
 const ID_DUPLICATES: usize = 111;
 const ID_BACK: usize = 112;
 const ID_REVEAL: usize = 113;
+const ID_CHANGED: usize = 114;
 const TIMER: usize = 1;
 const SEARCH_TIMER: usize = 2;
 const BROWSE_TIMER: usize = 3;
@@ -258,6 +261,7 @@ unsafe extern "system" {
     fn PostQuitMessage(exit_code: i32);
     fn PostMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> i32;
     fn GetMessageW(message: *mut Message, window: Handle, min: u32, max: u32) -> i32;
+    fn PeekMessageW(message: *mut Message, window: Handle, min: u32, max: u32, remove: u32) -> i32;
     fn IsDialogMessageW(window: Handle, message: *mut Message) -> i32;
     fn TranslateMessage(message: *const Message) -> i32;
     fn DispatchMessageW(message: *const Message) -> isize;
@@ -298,6 +302,7 @@ struct Controls {
     duplicates: Handle,
     back: Handle,
     reveal: Handle,
+    changed: Handle,
 }
 
 struct Row {
@@ -532,21 +537,50 @@ enum SearchMode {
 
 struct Results {
     rows: Vec<usize>,
-    duplicates: Option<Vec<search::DuplicateGroup>>,
+    duplicates: Option<Arc<search::DuplicateSearch>>,
     ends: Vec<usize>,
     status: String,
 }
 
 impl Results {
+    fn from_duplicates(search: search::DuplicateSearch) -> Self {
+        let mut total = 0;
+        let ends = search
+            .groups
+            .iter()
+            .map(|group| {
+                total += group.files.len();
+                total
+            })
+            .collect();
+        let mut status = format!(
+            "{} duplicate groups · {total} files · {} skipped",
+            search.groups.len(),
+            search.skipped.other + search.skipped.wof
+        );
+        if search.skipped.wof != 0 {
+            status.push_str(&format!(" ({} WOF)", search.skipped.wof));
+        }
+        Self {
+            rows: Vec::new(),
+            duplicates: Some(Arc::new(search)),
+            ends,
+            status,
+        }
+    }
+
     fn count(&self) -> usize {
         self.ends.last().copied().unwrap_or(self.rows.len())
     }
 
     fn row(&self, index: usize) -> Option<(usize, Option<usize>)> {
-        if let Some(groups) = &self.duplicates {
+        if let Some(result) = &self.duplicates {
             let group = self.ends.partition_point(|&end| end <= index);
             let start = if group == 0 { 0 } else { self.ends[group - 1] };
-            return Some((*groups.get(group)?.files.get(index - start)?, Some(group)));
+            return Some((
+                *result.groups.get(group)?.files.get(index - start)?,
+                Some(group),
+            ));
         }
         Some((*self.rows.get(index)?, None))
     }
@@ -556,6 +590,7 @@ struct SearchJob {
     result: mpsc::Receiver<Result<Results, String>>,
     cancel: Arc<AtomicBool>,
     started: Instant,
+    phase: &'static str,
 }
 
 struct ShellJobs {
@@ -572,6 +607,7 @@ struct App {
     search_job: RefCell<Option<SearchJob>>,
     folder_dialog: RefCell<Option<crate::shell::Browse>>,
     results: RefCell<Option<Results>>,
+    changed_window: Cell<Handle>,
     scan_status: RefCell<String>,
     refresh_notice: Cell<Option<&'static str>>,
     scan_generation: Cell<usize>,
@@ -700,6 +736,7 @@ impl App {
                 duplicates: self.button("Duplicates", ID_DUPLICATES),
                 back: self.button("Tree", ID_BACK),
                 reveal: self.button("Show in Explorer", ID_REVEAL),
+                changed: self.button("Changed files", ID_CHANGED),
                 list: self.control(
                     "SysListView32",
                     "File tree and search results",
@@ -723,6 +760,7 @@ impl App {
                 controls.duplicates,
                 controls.back,
                 controls.reveal,
+                controls.changed,
             ]
             .contains(&0)
             {
@@ -816,12 +854,17 @@ impl App {
             ] {
                 MoveWindow(control, x, 44, w, 26, 1);
             }
+            let extra_row = width < 824 && self.changed_count() != 0;
+            let changed_x = if extra_row { 10 } else { 640 };
+            let changed_y = if extra_row { 76 } else { 44 };
+            let list_offset = if extra_row { 32 } else { 0 };
+            MoveWindow(controls.changed, changed_x, changed_y, 172, 26, 1);
             MoveWindow(
                 controls.list,
                 10,
-                78,
+                78 + list_offset,
                 (width - 20).max(0),
-                (height - 109).max(0),
+                (height - 109 - list_offset).max(0),
                 1,
             );
             MoveWindow(
@@ -1115,6 +1158,7 @@ impl App {
             self.scan_generation
                 .set(self.scan_generation.get().wrapping_add(1));
             self.refresh_notice.set(None);
+            self.close_changed_window();
             let controls = self.controls.get();
             self.view.replace(View::default());
             self.results.replace(None);
@@ -1285,19 +1329,22 @@ impl App {
                     .collect()
             }
             1 => group
-                .and_then(|n| results.duplicates.as_ref()?.get(n))
+                .and_then(|n| results.duplicates.as_ref()?.groups.get(n))
                 .map_or_else(
                     || size_text(node.logical, node.partial),
                     |g| size_text(Some(g.size), false),
                 ),
-            2 => size_text(node.allocated, node.allocated_partial),
+            2 => match &results.duplicates {
+                Some(result) => size_text(result.allocated(id), false),
+                None => size_text(node.allocated, node.allocated_partial),
+            },
             3 => group.map(|n| (n + 1).to_string()).unwrap_or_default(),
             4 => group
-                .and_then(|n| results.duplicates.as_ref()?.get(n))
+                .and_then(|n| results.duplicates.as_ref()?.groups.get(n))
                 .map(|g| g.copies.to_string())
                 .unwrap_or_default(),
             5 => group
-                .and_then(|n| results.duplicates.as_ref()?.get(n))
+                .and_then(|n| results.duplicates.as_ref()?.groups.get(n))
                 .map(|g| size_text(g.allocated, g.allocated_partial))
                 .unwrap_or_default(),
             _ => String::new(),
@@ -1337,6 +1384,15 @@ impl App {
             }
             EnableWindow(controls.back, i32::from(!busy && !in_tree));
             EnableWindow(controls.reveal, i32::from(can_reveal));
+            let changed = self.changed_count();
+            if changed != 0 {
+                SetWindowTextW(
+                    controls.changed,
+                    wide(&format!("Changed files ({changed})")).as_ptr(),
+                );
+            }
+            ShowWindow(controls.changed, if changed == 0 { 0 } else { 8 });
+            EnableWindow(controls.changed, i32::from(!busy && changed != 0));
         }
     }
 
@@ -1428,81 +1484,97 @@ impl App {
                     },
                 )
             };
+            if self.start_search("Searching the selected folder", move |cancelled| {
+                let filter = match &mode {
+                    SearchMode::Duplicates => {
+                        return search::find_duplicates(&tree, &root, folder, cancelled)
+                            .map(Results::from_duplicates);
+                    }
+                    SearchMode::Extension(extension) => Filter::Extension(extension),
+                    SearchMode::Images => Filter::Images,
+                };
+                search::filter(&tree, folder, filter, cancelled).map(|rows| Results {
+                    status: format!("{} matching files", rows.len()),
+                    rows,
+                    duplicates: None,
+                    ends: Vec::new(),
+                })
+            }) {
+                self.tree_selection.set(index);
+            }
+        }
+    }
+
+    unsafe fn recheck_changed(&self) {
+        let previous = self
+            .results
+            .borrow()
+            .as_ref()
+            .and_then(|results| results.duplicates.clone());
+        let Some(previous) = previous.filter(|previous| !previous.changed.is_empty()) else {
+            return;
+        };
+        if self.job.borrow().is_some()
+            || self.search_job.borrow().is_some()
+            || self.folder_dialog.borrow().is_some()
+        {
+            return;
+        }
+        let (tree, root) = {
+            let view = self.view.borrow();
+            let Some(tree) = view.tree.clone() else {
+                return;
+            };
+            (tree, view.root.clone())
+        };
+        unsafe {
+            if self.start_search("Rechecking changed files", move |cancelled| {
+                search::recheck_duplicates(&tree, &root, &previous, cancelled)
+                    .map(Results::from_duplicates)
+            }) {
+                self.close_changed_window();
+                SetFocus(self.controls.get().stop);
+            }
+        }
+    }
+
+    unsafe fn start_search(
+        &self,
+        phase: &'static str,
+        search: impl FnOnce(&AtomicBool) -> Result<Results, String> + Send + 'static,
+    ) -> bool {
+        unsafe {
             let cancel = Arc::new(AtomicBool::new(false));
             let worker_cancel = Arc::clone(&cancel);
             let (send_result, result) = mpsc::channel();
             let started = Instant::now();
             if SetTimer(self.window.get(), SEARCH_TIMER, 80, 0) == 0 {
                 self.status("Could not start the search timer.");
-                return;
+                return false;
             }
             let worker = std::thread::Builder::new()
                 .name("FileHarbor search".into())
                 .spawn(move || {
-                    let result = match mode {
-                        SearchMode::Duplicates => {
-                            search::find_duplicates(&tree, &root, folder, &worker_cancel).map(
-                                |(groups, skipped)| {
-                                    let mut total = 0;
-                                    let ends = groups
-                                        .iter()
-                                        .map(|group| {
-                                            total += group.files.len();
-                                            total
-                                        })
-                                        .collect();
-                                    let mut status = format!(
-                                        "{} duplicate groups · {total} files · {} skipped",
-                                        groups.len(),
-                                        skipped.other + skipped.wof
-                                    );
-                                    if skipped.wof != 0 {
-                                        status.push_str(&format!(" ({} WOF)", skipped.wof));
-                                    }
-                                    Results {
-                                        rows: Vec::new(),
-                                        duplicates: Some(groups),
-                                        ends,
-                                        status,
-                                    }
-                                },
-                            )
-                        }
-                        mode => {
-                            let filter = match &mode {
-                                SearchMode::Extension(extension) => Filter::Extension(extension),
-                                _ => Filter::Images,
-                            };
-                            search::filter(&tree, folder, filter, &worker_cancel).map(|rows| {
-                                let status = format!("{} matching files", rows.len());
-                                Results {
-                                    rows,
-                                    duplicates: None,
-                                    ends: Vec::new(),
-                                    status,
-                                }
-                            })
-                        }
-                    };
-                    let _ = send_result.send(result);
+                    let _ = send_result.send(search(&worker_cancel));
                 });
             if let Err(error) = worker {
                 KillTimer(self.window.get(), SEARCH_TIMER);
                 self.status(&format!("Could not start search: {error}"));
-                return;
+                return false;
             }
-            self.tree_selection.set(index);
             self.search_job.replace(Some(SearchJob {
                 result,
                 cancel,
                 started,
+                phase,
             }));
             let controls = self.controls.get();
             EnableWindow(controls.scan, 0);
             EnableWindow(controls.stop, 1);
             SetFocus(controls.stop);
             self.update_actions();
-            self.status("Searching the selected folder · 0.0 s");
+            self.status(&format!("{phase} · 0.0 s"));
+            true
         }
     }
 
@@ -1519,7 +1591,7 @@ impl App {
                         let phase = if cancelled {
                             "Stopping search"
                         } else {
-                            "Searching the selected folder"
+                            job.phase
                         };
                         self.status(&format!("{phase} · {elapsed:.1} s"));
                         return;
@@ -1559,6 +1631,10 @@ impl App {
 
     unsafe fn back_to_tree(&self) {
         unsafe {
+            if self.search_job.borrow().is_some() {
+                return;
+            }
+            self.close_changed_window();
             if self.results.replace(None).is_none() {
                 return;
             }
@@ -2115,6 +2191,7 @@ unsafe extern "system" fn window_proc(
                     ID_IMAGES => app.search(SearchMode::Images),
                     ID_DUPLICATES => app.search(SearchMode::Duplicates),
                     ID_BACK => app.back_to_tree(),
+                    ID_CHANGED => app.open_changed_window(),
                     ID_REVEAL => {
                         if let Some(index) = app.selected() {
                             app.shell_action(index, None, true);
@@ -2123,6 +2200,7 @@ unsafe extern "system" fn window_proc(
                     _ => {}
                 },
                 WM_DESTROY => {
+                    app.close_changed_window();
                     app.folder_dialog.replace(None);
                     if let Some(job) = app.job.borrow().as_ref() {
                         job.cancel.store(true, Ordering::Relaxed);
@@ -2143,6 +2221,16 @@ unsafe extern "system" fn window_proc(
 pub fn show_error(message: &str) {
     unsafe {
         MessageBoxW(0, wide(message).as_ptr(), wide("FileHarbor").as_ptr(), 0x10);
+    }
+}
+
+pub(crate) fn dispatch_pending_messages() {
+    unsafe {
+        let mut message: Message = std::mem::zeroed();
+        while PeekMessageW(&mut message, 0, 0, 0, 1) != 0 {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
     }
 }
 
@@ -2185,6 +2273,12 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
                 std::io::Error::last_os_error()
             ));
         }
+        if !changed::register(instance) {
+            return Err(format!(
+                "Could not register the changed files window: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
         let auto_scan = root.is_some();
         let app = Box::new(App {
             window: Cell::new(0),
@@ -2195,6 +2289,7 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             search_job: RefCell::new(None),
             folder_dialog: RefCell::new(None),
             results: RefCell::new(None),
+            changed_window: Cell::new(0),
             scan_status: RefCell::new(String::new()),
             refresh_notice: Cell::new(None),
             scan_generation: Cell::new(0),
@@ -2252,6 +2347,9 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
                 }
                 0 => return Ok(()),
                 _ => {}
+            }
+            if app.dispatch_changed_message(&mut message) {
+                continue;
             }
             if message.message == WM_KEYDOWN {
                 let controls = app.controls.get();

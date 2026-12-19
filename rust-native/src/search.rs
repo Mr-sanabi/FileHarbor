@@ -2,14 +2,14 @@
 
 mod windows;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::scan::{node_path, Node, Tree};
-use windows::{Content, FileIdentity, Sha256};
+use crate::scan::{node_path, Tree};
+use windows::{Content, ContentStamp, FileIdentity, Sha256};
 
 const HASH_CHUNK_SIZE: usize = 1024 * 1024;
 const IMAGE_EXTENSIONS: &[&str] = &[
@@ -124,10 +124,44 @@ pub struct DuplicateGroup {
     pub allocated_partial: bool,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DuplicateSkips {
     pub other: usize,
     pub wof: usize,
+}
+
+#[derive(Debug)]
+pub struct DuplicateSearch {
+    pub groups: Vec<DuplicateGroup>,
+    pub skipped: DuplicateSkips,
+    pub changed: Vec<usize>,
+    candidates: Vec<usize>,
+    snapshot_skips: DuplicateSkips,
+    states: HashMap<usize, CandidateState>,
+}
+
+impl DuplicateSearch {
+    pub fn allocated(&self, id: usize) -> Option<u64> {
+        match self.states.get(&id) {
+            Some(CandidateState::Hashed(stamp, _)) => stamp.allocated,
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CandidateState {
+    Ready(ContentStamp),
+    Hashed(ContentStamp, Digest),
+    Changed { size: u64, stamp: ContentStamp },
+    Unavailable(Option<ContentStamp>),
+}
+
+#[derive(Default)]
+struct RecheckScope {
+    sizes: HashSet<u64>,
+    published: HashSet<usize>,
+    failed: HashSet<usize>,
 }
 
 pub fn find_duplicates(
@@ -135,13 +169,13 @@ pub fn find_duplicates(
     root: &Path,
     folder_id: usize,
     cancelled: &AtomicBool,
-) -> Result<(Vec<DuplicateGroup>, DuplicateSkips)> {
+) -> Result<DuplicateSearch> {
     let folder = tree
         .nodes
         .get(folder_id)
         .filter(|node| node.directory && !node.skipped)
         .ok_or("Choose a scanned folder")?;
-    let mut by_size = Buckets::default();
+    let mut candidates = Vec::new();
     let mut skipped = DuplicateSkips::default();
     let mut stack = vec![folder.children.iter()];
     while let Some(children) = stack.last_mut() {
@@ -157,43 +191,162 @@ pub fn find_duplicates(
             }
         } else if node.wof {
             skipped.wof += 1;
-        } else if let Some(size) = node.logical.filter(|_| !node.skipped && !node.link) {
-            by_size.push(size, id);
+        } else if node.logical.is_some() && !node.skipped && !node.link {
+            candidates.push(id);
         } else {
             skipped.other += 1;
         }
     }
+    complete_search(
+        tree,
+        root,
+        candidates,
+        skipped,
+        HashMap::new(),
+        None,
+        cancelled,
+    )
+}
+
+pub fn recheck_duplicates(
+    tree: &Tree,
+    root: &Path,
+    previous: &DuplicateSearch,
+    cancelled: &AtomicBool,
+) -> Result<DuplicateSearch> {
     check_cancelled(cancelled)?;
-    if by_size.entries.iter().all(|(_, ids)| ids.len() < 2) {
-        return Ok((Vec::new(), skipped));
+    let mut states = previous.states.clone();
+    let mut scope = RecheckScope::default();
+    for group in &previous.groups {
+        for &id in &group.files {
+            check_cancelled(cancelled)?;
+            scope.published.insert(id);
+        }
+    }
+    for &id in &previous.changed {
+        check_cancelled(cancelled)?;
+        let CandidateState::Changed { size, stamp } = states[&id] else {
+            unreachable!("changed candidate must have a changed state");
+        };
+        scope.sizes.insert(size);
+        let state = match open_candidate(tree, root, id) {
+            Ok(content) if content.stamp.identity == stamp.identity => {
+                scope.sizes.insert(content.stamp.size);
+                CandidateState::Ready(content.stamp)
+            }
+            _ => {
+                scope.failed.insert(id);
+                CandidateState::Unavailable(Some(stamp))
+            }
+        };
+        states.insert(id, state);
     }
 
-    let sha256 = Sha256::new()?;
-    let mut buffer = vec![0; HASH_CHUNK_SIZE];
+    complete_search(
+        tree,
+        root,
+        previous.candidates.clone(),
+        previous.snapshot_skips,
+        states,
+        Some(&scope),
+        cancelled,
+    )
+}
+
+fn complete_search(
+    tree: &Tree,
+    root: &Path,
+    candidates: Vec<usize>,
+    snapshot_skips: DuplicateSkips,
+    mut states: HashMap<usize, CandidateState>,
+    scope: Option<&RecheckScope>,
+    cancelled: &AtomicBool,
+) -> Result<DuplicateSearch> {
+    let affected_size = |size: &u64| scope.is_none_or(|scope| scope.sizes.contains(size));
+    let mut by_size = Buckets::default();
+    for &id in &candidates {
+        check_cancelled(cancelled)?;
+        let snapshot_size = || tree.nodes[id].logical.expect("duplicate candidate size");
+        let size = match states.get(&id) {
+            Some(CandidateState::Hashed(stamp, _) | CandidateState::Ready(stamp)) => stamp.size,
+            Some(CandidateState::Changed { .. }) => continue,
+            Some(CandidateState::Unavailable(stamp)) => {
+                let size = stamp.map_or_else(snapshot_size, |stamp| stamp.size);
+                if !scope
+                    .is_some_and(|scope| scope.sizes.contains(&size) && !scope.failed.contains(&id))
+                {
+                    continue;
+                }
+                size
+            }
+            None => snapshot_size(),
+        };
+        by_size.push(size, id);
+    }
+
+    let mut hasher = None;
+    for (size, ids) in &by_size.entries {
+        if ids.len() < 2 || !affected_size(size) {
+            continue;
+        }
+        for &id in ids {
+            check_cancelled(cancelled)?;
+            let baseline = match states.get(&id) {
+                Some(CandidateState::Hashed(..)) => continue,
+                Some(CandidateState::Ready(stamp)) => Some(*stamp),
+                Some(CandidateState::Unavailable(stamp)) => *stamp,
+                _ => None,
+            };
+            let state = match open_candidate(tree, root, id) {
+                Ok(content) => {
+                    let stamp = content.stamp;
+                    if baseline.is_some_and(|expected| stamp.identity != expected.identity) {
+                        CandidateState::Unavailable(baseline)
+                    } else if !baseline.map_or_else(
+                        || stamp.matches_snapshot(*size, tree.nodes[id].modified()),
+                        |expected| expected == stamp,
+                    ) {
+                        CandidateState::Changed { size: *size, stamp }
+                    } else {
+                        let (sha256, buffer) = match &mut hasher {
+                            Some(hasher) => hasher,
+                            slot => slot.insert((Sha256::new()?, vec![0; HASH_CHUNK_SIZE])),
+                        };
+                        digest_candidate(content, sha256, buffer, cancelled)?
+                    }
+                }
+                Err(_) => CandidateState::Unavailable(baseline),
+            };
+            states.insert(id, state);
+        }
+    }
+
+    // Check early results after the last content read. The pass never rereads a changed file.
     let mut groups = Vec::new();
     for (size, ids) in by_size.entries {
         check_cancelled(cancelled)?;
-        if ids.len() < 2 {
-            continue;
-        }
         let mut by_digest = Buckets::default();
         for id in ids {
             check_cancelled(cancelled)?;
-            let path = node_path(root, &tree.nodes, id);
-            match digest(
-                &sha256,
-                &path,
-                &tree.nodes[id],
-                size,
-                (tree.nodes[id].reference != 0).then_some((tree.serial, tree.nodes[id].reference)),
-                &mut buffer,
-                cancelled,
-            ) {
-                Ok((digest, identity, allocated)) => {
-                    by_digest.push(digest, (id, identity, allocated))
+            let Some(state) = states.get_mut(&id) else {
+                continue;
+            };
+            if affected_size(&size) || scope.is_some_and(|scope| scope.published.contains(&id)) {
+                if let CandidateState::Ready(stamp) | CandidateState::Hashed(stamp, _) = *state {
+                    *state = match open_candidate(tree, root, id) {
+                        Ok(content) if content.stamp == stamp => *state,
+                        Ok(content) if content.stamp.identity == stamp.identity => {
+                            CandidateState::Changed {
+                                size,
+                                stamp: content.stamp,
+                            }
+                        }
+                        _ => CandidateState::Unavailable(Some(stamp)),
+                    };
                 }
-                Err(DigestError::Unavailable) => skipped.other += 1,
-                Err(DigestError::Search(error)) => return Err(error),
+            }
+            if let CandidateState::Hashed(stamp, digest) = *state {
+                by_digest.push(digest, (id, stamp.hardlink_identity(), stamp.allocated));
             }
         }
         for (_, matches) in by_digest.entries {
@@ -205,9 +358,33 @@ pub fn find_duplicates(
             }
         }
     }
+
+    let mut skipped = snapshot_skips;
+    let mut changed = Vec::new();
+    for &id in &candidates {
+        check_cancelled(cancelled)?;
+        match states.get(&id) {
+            Some(CandidateState::Unavailable(_)) => skipped.other += 1,
+            Some(CandidateState::Changed { .. }) => changed.push(id),
+            _ => {}
+        }
+    }
     groups.sort_by_key(|group| std::cmp::Reverse((group.allocated, group.size)));
     check_cancelled(cancelled)?;
-    Ok((groups, skipped))
+    Ok(DuplicateSearch {
+        groups,
+        skipped,
+        changed,
+        candidates,
+        snapshot_skips,
+        states,
+    })
+}
+
+fn open_candidate(tree: &Tree, root: &Path, id: usize) -> std::io::Result<Content> {
+    let node = &tree.nodes[id];
+    let snapshot = (node.reference != 0).then_some((tree.serial, node.reference));
+    Content::open(&node_path(root, &tree.nodes, id), snapshot)
 }
 
 // Keep the encounter order for equal-ranked groups, matching Python's ordered dictionaries.
@@ -281,54 +458,42 @@ fn duplicate_group(
     }))
 }
 
-type Digest = ([u8; 32], Option<FileIdentity>, Option<u64>);
+type Digest = [u8; 32];
 
-enum DigestError {
-    Unavailable,
-    Search(String),
-}
-
-impl From<io::Error> for DigestError {
-    fn from(_: io::Error) -> Self {
-        Self::Unavailable
-    }
-}
-
-impl From<String> for DigestError {
-    fn from(error: String) -> Self {
-        Self::Search(error)
-    }
-}
-
-fn digest(
+fn digest_candidate(
+    mut content: Content,
     sha256: &Sha256,
-    path: &Path,
-    node: &Node,
-    size: u64,
-    snapshot: Option<(u64, u64)>,
     buffer: &mut [u8],
     cancelled: &AtomicBool,
-) -> std::result::Result<Digest, DigestError> {
-    let mut content = Content::open(path, size, node.modified(), snapshot)?;
+) -> Result<CandidateState> {
+    let stamp = content.stamp;
+    let changed = CandidateState::Changed {
+        size: stamp.size,
+        stamp,
+    };
     let hash = sha256.start()?;
     let mut total = 0;
     loop {
         check_cancelled(cancelled)?;
-        let bytes = content.file.read(buffer)?;
+        let Ok(bytes) = content.file.read(buffer) else {
+            return Ok(CandidateState::Unavailable(Some(stamp)));
+        };
         if bytes == 0 {
             break;
         }
         total += bytes as u64;
-        if total > size {
-            return Err(DigestError::Unavailable);
+        if total > stamp.size {
+            return Ok(changed);
         }
         hash.update(&buffer[..bytes])?;
     }
-    if total != size {
-        return Err(DigestError::Unavailable);
+    match content.current_stamp() {
+        Ok(current) if total == stamp.size && current == stamp => {
+            Ok(CandidateState::Hashed(stamp, hash.finish()?))
+        }
+        Ok(_) => Ok(changed),
+        Err(_) => Ok(CandidateState::Unavailable(Some(stamp))),
     }
-    content.verify_unchanged()?;
-    Ok((hash.finish()?, content.identity, content.allocated))
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
@@ -341,6 +506,7 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::Node;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
@@ -411,17 +577,23 @@ mod tests {
         assert!(!node_path(&root.0, &tree.nodes, unique).exists());
 
         let cancel = AtomicBool::new(false);
-        let (groups, skipped) = find_duplicates(&tree, &root.0, folder, &cancel).unwrap();
+        let DuplicateSearch {
+            groups,
+            skipped,
+            changed: changed_ids,
+            ..
+        } = find_duplicates(&tree, &root.0, folder, &cancel).unwrap();
+        assert_eq!(changed_ids, [changed]);
         let [group] = groups.as_slice() else {
             panic!("expected one group, got {groups:?}");
         };
         assert_eq!(group.files, [second, first]);
         assert_eq!(
             (group.copies, group.size, skipped.other, skipped.wof),
-            (2, 3, 3, 0)
+            (2, 3, 2, 0)
         );
         assert!(!group.allocated_partial);
-        let (groups, _) = find_duplicates(&tree, &root.0, 0, &cancel).unwrap();
+        let DuplicateSearch { groups, .. } = find_duplicates(&tree, &root.0, 0, &cancel).unwrap();
         assert_eq!(groups[0].copies, 3);
         assert!(find_duplicates(&tree, &root.0, first, &cancel).is_err());
         cancel.store(true, Ordering::Relaxed);
@@ -429,6 +601,191 @@ mod tests {
             find_duplicates(&tree, &root.0, folder, &cancel).unwrap_err(),
             "Search cancelled"
         );
+    }
+
+    #[test]
+    fn recheck_moves_changed_candidates_to_cached_and_previously_unread_sizes() {
+        let root = TempRoot::new();
+        let mut tree = tree();
+        let cached_match = add(&mut tree, 0, "cached-match", Some(3));
+        let cached_different = add(&mut tree, 0, "cached-different", Some(3));
+        let cached_joiner = add(&mut tree, 0, "cached-joiner", Some(2));
+        let unread_joiner = add(&mut tree, 0, "unread-joiner", Some(2));
+        let old_peer = add(&mut tree, 0, "old-peer", Some(2));
+        let unread_match = add(&mut tree, 0, "unread-match", Some(4));
+        for (id, bytes) in [
+            (cached_match, &b"abc"[..]),
+            (cached_different, &b"xyz"[..]),
+            (cached_joiner, &b"abc"[..]),
+            (unread_joiner, &b"abcd"[..]),
+            (old_peer, &b"ab"[..]),
+            (unread_match, &b"abcd"[..]),
+        ] {
+            fs::write(node_path(&root.0, &tree.nodes, id), bytes).unwrap();
+        }
+
+        let cancel = AtomicBool::new(false);
+        let initial = find_duplicates(&tree, &root.0, 0, &cancel).unwrap();
+        assert!(initial.groups.is_empty());
+        assert_eq!(initial.changed, [cached_joiner, unread_joiner]);
+        assert!(!initial.states.contains_key(&unread_match));
+        assert!(matches!(
+            initial.states[&cached_match],
+            CandidateState::Hashed(..)
+        ));
+
+        let retried = recheck_duplicates(&tree, &root.0, &initial, &cancel).unwrap();
+        assert!(retried.changed.is_empty());
+        assert_eq!(retried.skipped, DuplicateSkips::default());
+        assert_eq!(retried.groups.len(), 2);
+        let files = |size| {
+            retried
+                .groups
+                .iter()
+                .find(|group| group.size == size)
+                .unwrap()
+                .files
+                .as_slice()
+        };
+        assert_eq!(files(4), [unread_joiner, unread_match]);
+        assert_eq!(files(3), [cached_match, cached_joiner]);
+        assert_eq!(
+            retried.allocated(cached_match),
+            initial.allocated(cached_match)
+        );
+    }
+
+    #[test]
+    fn batch_omits_invalidated_cached_hashes_and_does_not_retry_them_automatically() {
+        let root = TempRoot::new();
+        let mut tree = tree();
+        let cached = add(&mut tree, 0, "cached", Some(3));
+        let stable = add(&mut tree, 0, "stable", Some(3));
+        let changed = add(&mut tree, 0, "changed", Some(3));
+        let unavailable = add(&mut tree, 0, "unavailable", Some(3));
+        for (id, bytes) in [
+            (cached, &b"abc"[..]),
+            (stable, &b"abc"[..]),
+            (changed, &b"abcd"[..]),
+            (unavailable, &b"abcd"[..]),
+        ] {
+            fs::write(node_path(&root.0, &tree.nodes, id), bytes).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let initial = find_duplicates(&tree, &root.0, 0, &cancel).unwrap();
+        assert_eq!(initial.groups[0].files, [cached, stable]);
+        assert_eq!(initial.changed, [changed, unavailable]);
+
+        fs::write(node_path(&root.0, &tree.nodes, cached), b"xyz").unwrap();
+        fs::remove_file(node_path(&root.0, &tree.nodes, unavailable)).unwrap();
+        fs::write(node_path(&root.0, &tree.nodes, changed), b"abc").unwrap();
+        let retried = recheck_duplicates(&tree, &root.0, &initial, &cancel).unwrap();
+        assert_eq!(retried.groups[0].files, [stable, changed]);
+        assert_eq!(retried.changed, [cached]);
+        assert_eq!(retried.skipped.other, 1);
+        assert_eq!(initial.groups[0].files, [cached, stable]);
+
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            recheck_duplicates(&tree, &root.0, &retried, &cancel).unwrap_err(),
+            "Search cancelled"
+        );
+        assert_eq!(retried.changed, [cached]);
+        cancel.store(false, Ordering::Relaxed);
+        let next = recheck_duplicates(&tree, &root.0, &retried, &cancel).unwrap();
+        assert!(next.changed.is_empty());
+        assert_eq!(next.groups[0].files, [stable, changed]);
+        assert_eq!(next.skipped.other, 1);
+    }
+
+    #[test]
+    fn publication_detects_a_change_after_hashing_and_recheck_rejects_replacement() {
+        let root = TempRoot::new();
+        let mut tree = tree();
+        let first = add(&mut tree, 0, "first", Some(3));
+        let second = add(&mut tree, 0, "second", Some(3));
+        let first_path = node_path(&root.0, &tree.nodes, first);
+        fs::write(&first_path, b"abc").unwrap();
+        fs::write(node_path(&root.0, &tree.nodes, second), b"abc").unwrap();
+        let cancel = AtomicBool::new(false);
+        let hashed = find_duplicates(&tree, &root.0, 0, &cancel).unwrap();
+        assert_eq!(hashed.groups[0].files, [first, second]);
+
+        fs::write(&first_path, b"abcd").unwrap();
+        let published = complete_search(
+            &tree,
+            &root.0,
+            hashed.candidates,
+            hashed.snapshot_skips,
+            hashed.states,
+            None,
+            &cancel,
+        )
+        .unwrap();
+        assert!(published.groups.is_empty());
+        assert_eq!(published.changed, [first]);
+        assert_eq!(published.skipped, DuplicateSkips::default());
+
+        fs::rename(&first_path, root.0.join("old-first")).unwrap();
+        fs::write(&first_path, b"abc").unwrap();
+        let retried = recheck_duplicates(&tree, &root.0, &published, &cancel).unwrap();
+        assert!(retried.groups.is_empty());
+        assert!(retried.changed.is_empty());
+        assert_eq!(retried.skipped.other, 1);
+    }
+
+    #[test]
+    fn recheck_validates_published_groups_outside_the_retried_sizes() {
+        let root = TempRoot::new();
+        let mut tree = tree();
+        let first = add(&mut tree, 0, "first", Some(3));
+        let second = add(&mut tree, 0, "second", Some(3));
+        let third = add(&mut tree, 0, "third", Some(3));
+        let changed = add(&mut tree, 0, "changed", Some(5));
+        let stable = add(&mut tree, 0, "stable", Some(5));
+        for id in [first, second, third] {
+            fs::write(node_path(&root.0, &tree.nodes, id), b"abc").unwrap();
+        }
+        fs::write(node_path(&root.0, &tree.nodes, changed), b"abcd").unwrap();
+        fs::write(node_path(&root.0, &tree.nodes, stable), b"abcde").unwrap();
+        let cancel = AtomicBool::new(false);
+        let initial = find_duplicates(&tree, &root.0, 0, &cancel).unwrap();
+        assert_eq!(initial.groups[0].files, [first, second, third]);
+        assert_eq!(initial.changed, [changed]);
+
+        fs::write(node_path(&root.0, &tree.nodes, first), b"xyz").unwrap();
+        let retried = recheck_duplicates(&tree, &root.0, &initial, &cancel).unwrap();
+        assert_eq!(retried.changed, [first]);
+        assert_eq!(retried.groups[0].files, [second, third]);
+        assert_eq!(retried.skipped, DuplicateSkips::default());
+    }
+
+    #[test]
+    fn recheck_can_hash_an_available_peer_previously_skipped_at_that_size() {
+        let root = TempRoot::new();
+        let mut tree = tree();
+        let changed = add(&mut tree, 0, "changed", Some(2));
+        let old_peer = add(&mut tree, 0, "old-peer", Some(2));
+        let stable = add(&mut tree, 0, "stable", Some(3));
+        let missing = add(&mut tree, 0, "missing", Some(3));
+        for (id, bytes) in [
+            (changed, &b"abc"[..]),
+            (old_peer, &b"ab"[..]),
+            (stable, &b"xyz"[..]),
+        ] {
+            fs::write(node_path(&root.0, &tree.nodes, id), bytes).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let initial = find_duplicates(&tree, &root.0, 0, &cancel).unwrap();
+        assert!(initial.groups.is_empty());
+        assert_eq!(initial.changed, [changed]);
+        assert_eq!(initial.skipped.other, 1);
+
+        fs::write(node_path(&root.0, &tree.nodes, missing), b"abc").unwrap();
+        let retried = recheck_duplicates(&tree, &root.0, &initial, &cancel).unwrap();
+        assert_eq!(retried.groups[0].files, [changed, missing]);
+        assert!(retried.changed.is_empty());
+        assert_eq!(retried.skipped, DuplicateSkips::default());
     }
 
     #[test]
@@ -448,22 +805,27 @@ mod tests {
         fs::hard_link(&source_path, &alias_path).unwrap();
 
         let cancel = AtomicBool::new(false);
-        let (groups, skipped) = find_duplicates(&tree, &root.0, level3, &cancel).unwrap();
+        let DuplicateSearch {
+            groups, skipped, ..
+        } = find_duplicates(&tree, &root.0, level3, &cancel).unwrap();
         assert!(groups.is_empty());
         assert_eq!(skipped, DuplicateSkips::default());
 
         let copy = add(&mut tree, level3, "copy.bin", Some(8192));
         let copy_path = node_path(&root.0, &tree.nodes, copy);
         fs::copy(&source_path, &copy_path).unwrap();
-        let expected = Content::open(&source_path, 8192, None, None)
+        let expected = Content::open(&source_path, None)
             .unwrap()
+            .stamp
             .allocated
             .unwrap()
-            + Content::open(&copy_path, 8192, None, None)
+            + Content::open(&copy_path, None)
                 .unwrap()
+                .stamp
                 .allocated
                 .unwrap();
-        let (groups, _) = find_duplicates(&tree, &root.0, level3, &cancel).unwrap();
+        let DuplicateSearch { groups, .. } =
+            find_duplicates(&tree, &root.0, level3, &cancel).unwrap();
         assert_eq!(groups[0].files, [source, alias, copy]);
         assert_eq!(groups[0].copies, 2);
         assert_eq!(groups[0].allocated, Some(expected));
@@ -482,8 +844,9 @@ mod tests {
             fs::write(node_path(&root.0, &tree.nodes, id), b"abc").unwrap();
         }
 
-        let (groups, skipped) =
-            find_duplicates(&tree, &root.0, 0, &AtomicBool::new(false)).unwrap();
+        let DuplicateSearch {
+            groups, skipped, ..
+        } = find_duplicates(&tree, &root.0, 0, &AtomicBool::new(false)).unwrap();
         assert!(groups.is_empty());
         assert_eq!(skipped, DuplicateSkips { other: 0, wof: 2 });
     }
@@ -521,7 +884,7 @@ mod tests {
         let root = TempRoot::new();
         let path = root.0.join("replacement.txt");
         std::fs::write(&path, b"data").unwrap();
-        let error = Content::open(&path, 4, None, Some((0, 1))).err().unwrap();
+        let error = Content::open(&path, Some((0, 1))).err().unwrap();
         assert_eq!(error.to_string(), "File identity changed since the scan");
     }
 
