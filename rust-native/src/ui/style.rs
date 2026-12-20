@@ -19,6 +19,13 @@ unsafe extern "system" {
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
+    fn AddFontMemResourceEx(
+        data: *const u8,
+        size: u32,
+        reserved: *mut c_void,
+        count: *mut u32,
+    ) -> Handle;
+    fn RemoveFontMemResourceEx(resource: Handle) -> i32;
     fn CreateFontW(
         height: i32,
         width: i32,
@@ -35,12 +42,26 @@ unsafe extern "system" {
         pitch: u32,
         face: *const u16,
     ) -> Handle;
+    fn GetTextExtentPoint32W(dc: Handle, text: *const u16, len: i32, size: *mut Point) -> i32;
+    fn GetGlyphIndicesW(
+        dc: Handle,
+        text: *const u16,
+        len: i32,
+        glyphs: *mut u16,
+        flags: u32,
+    ) -> u32;
 }
+
+const GEIST: &[u8] = include_bytes!("../../assets/fonts/Geist/Geist-Regular.ttf");
+const GEIST_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/Geist/Geist-Medium.ttf");
+const IOSKELEY: &[u8] = include_bytes!("../../assets/fonts/IoskeleyMono/IoskeleyMono-Regular.ttf");
 
 pub(super) struct Style {
     dpi: Cell<i32>,
     font: Cell<Handle>,
-    icons: Cell<Handle>,
+    medium: Cell<Handle>,
+    numeric: Cell<Handle>,
+    resources: [Handle; 3],
     hovered: Cell<Handle>,
     pub(super) divider: Handle,
     pub(super) light_divider: Handle,
@@ -50,14 +71,14 @@ fn scale(dip: i32, dpi: i32) -> i32 {
     (dip as i64 * dpi as i64 + 48).div_euclid(96) as i32
 }
 
-unsafe fn create_font(dpi: i32, face: &str, height: i32) -> Handle {
+unsafe fn create_font(dpi: i32, face: &str, weight: i32) -> Handle {
     unsafe {
         CreateFontW(
-            -scale(height, dpi),
+            -scale(14, dpi),
             0,
             0,
             0,
-            400,
+            weight,
             0,
             0,
             0,
@@ -71,15 +92,46 @@ unsafe fn create_font(dpi: i32, face: &str, height: i32) -> Handle {
     }
 }
 
+unsafe fn fonts(dpi: i32, resources: &[Handle; 3]) -> [Handle; 3] {
+    let regular = if resources[0] != 0 {
+        "Geist"
+    } else {
+        "Segoe UI"
+    };
+    let medium = if resources[1] != 0 {
+        "Geist Medium"
+    } else {
+        regular
+    };
+    let numeric = if resources[2] != 0 {
+        "Ioskeley Mono"
+    } else {
+        regular
+    };
+    unsafe {
+        [
+            create_font(dpi, regular, 400),
+            create_font(dpi, medium, 500),
+            create_font(dpi, numeric, 400),
+        ]
+    }
+}
+
 impl Style {
     pub(super) unsafe fn new() -> Self {
         unsafe {
             SetProcessDpiAwarenessContext(-4); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
             let dpi = GetDpiForSystem() as i32;
+            let resources = [GEIST, GEIST_MEDIUM, IOSKELEY].map(|data| {
+                AddFontMemResourceEx(data.as_ptr(), data.len() as u32, ptr::null_mut(), &mut 0)
+            });
+            let [font, medium, numeric] = fonts(dpi, &resources);
             Self {
                 dpi: Cell::new(dpi),
-                font: Cell::new(create_font(dpi, "Segoe UI", 14)),
-                icons: Cell::new(create_font(dpi, "Segoe MDL2 Assets", 15)),
+                font: Cell::new(font),
+                medium: Cell::new(medium),
+                numeric: Cell::new(numeric),
+                resources,
                 hovered: Cell::new(0),
                 divider: CreateSolidBrush(0x414141),
                 light_divider: CreateSolidBrush(0xdfdcd9),
@@ -91,12 +143,16 @@ impl Style {
 impl Drop for Style {
     fn drop(&mut self) {
         for object in [
-            self.icons.get(),
             self.font.get(),
+            self.medium.get(),
+            self.numeric.get(),
             self.divider,
             self.light_divider,
         ] {
             unsafe { DeleteObject(object) };
+        }
+        for resource in self.resources.into_iter().filter(|&handle| handle != 0) {
+            unsafe { RemoveFontMemResourceEx(resource) };
         }
     }
 }
@@ -114,24 +170,45 @@ impl App {
         }
     }
 
+    pub(super) fn medium_font(&self) -> Handle {
+        let font = self.style.medium.get();
+        if font != 0 {
+            font
+        } else {
+            self.font()
+        }
+    }
+
+    pub(super) unsafe fn select_numeric_font(&self, dc: Handle, text: &[u16]) {
+        let font = self.style.numeric.get();
+        let mut glyphs = [0; 48];
+        unsafe {
+            if font != 0 && text.len() <= glyphs.len() {
+                SelectObject(dc, font);
+                let result =
+                    GetGlyphIndicesW(dc, text.as_ptr(), text.len() as i32, glyphs.as_mut_ptr(), 1);
+                if result != u32::MAX && !glyphs[..text.len()].contains(&0xffff) {
+                    return;
+                }
+            }
+            SelectObject(dc, self.font());
+        }
+    }
+
     pub(super) unsafe fn change_dpi(&self, dpi: i32, bounds: &Rect) {
         unsafe {
             self.style.dpi.set(dpi);
-            let old = self.style.font.replace(create_font(dpi, "Segoe UI", 14));
-            DeleteObject(
-                self.style
-                    .icons
-                    .replace(create_font(dpi, "Segoe MDL2 Assets", 15)),
-            );
-            for button in self.drives.get().into_iter().filter(|&b| b != 0) {
-                send(button, WM_SETFONT, self.font() as usize, 1);
-            }
+            let [font, medium, numeric] = fonts(dpi, &self.style.resources);
+            let old = [
+                self.style.font.replace(font),
+                self.style.medium.replace(medium),
+                self.style.numeric.replace(numeric),
+            ];
             let c = self.controls.get();
             for control in [
                 c.edit,
-                c.browse,
+                c.location,
                 c.scan,
-                c.stop,
                 c.theme,
                 c.extension_menu,
                 c.extension,
@@ -139,7 +216,7 @@ impl App {
                 c.images,
                 c.duplicates,
                 c.back,
-                c.reveal,
+                c.more,
                 c.changed,
                 c.columns,
                 c.list,
@@ -148,7 +225,10 @@ impl App {
             ] {
                 send(control, WM_SETFONT, self.font() as usize, 1);
             }
-            DeleteObject(old);
+            self.update_changed_fonts();
+            for font in old {
+                DeleteObject(font);
+            }
             SetWindowPos(
                 self.window.get(),
                 0,
@@ -180,12 +260,13 @@ impl App {
                 (false, ..) => (0xffffff, LIGHT_TEXT),
             };
             let id = item.id as usize;
+            let working = id == ID_SCAN && self.scan_cancellation().is_some();
             let active = self.active_action(id);
             let accent = if dark { 0xffc477 } else { 0xad5900 };
             if active {
                 fill = if dark { 0x453526 } else { 0xffe6cc };
                 text = accent;
-            } else if id == ID_SCAN && !disabled {
+            } else if id == ID_SCAN && !working && !disabled {
                 (fill, text) = match (dark, pressed, hover) {
                     (true, true, _) => (0xf3a358, 0x21170a),
                     (true, _, true) => (0xffd49f, 0x21170a),
@@ -196,7 +277,7 @@ impl App {
                 };
             } else if matches!(
                 id,
-                ID_THEME | ID_BACK | ID_IMAGES | ID_DUPLICATES | ID_STOP | ID_REVEAL | ID_COLUMNS
+                ID_THEME | ID_MORE | ID_BACK | ID_IMAGES | ID_DUPLICATES | ID_COLUMNS
             ) && (!hover || disabled)
                 && !pressed
             {
@@ -225,34 +306,53 @@ impl App {
             }
             SetBkMode(item.dc, 1);
             SetTextColor(item.dc, text);
-            let label = window_text(item.window);
-            let old = SelectObject(item.dc, self.font());
+            let label = match id {
+                ID_THEME => Vec::new(),
+                ID_MORE => vec![0x2026],
+                _ => window_text(item.window),
+            };
+            let old = SelectObject(item.dc, self.medium_font());
             let mut rect = Rect { ..item.area };
             let mut flags = 0x25;
-            if let Some(glyph) = toolbar::glyph(id) {
+            if let Some(icon) = super::icons::for_button(id, working) {
                 let mut extent: Rect = std::mem::zeroed();
+                if !label.is_empty() {
+                    DrawTextW(
+                        item.dc,
+                        label.as_ptr(),
+                        label.len() as i32,
+                        &mut extent,
+                        0x420,
+                    );
+                }
+                let size = self.px(16);
+                let space = if label.is_empty() {
+                    size
+                } else {
+                    size + self.px(6)
+                };
+                rect.left += ((rect.right - rect.left - extent.right - space) / 2).max(0);
+                super::icons::draw(
+                    item.dc,
+                    rect.left,
+                    rect.top + (rect.bottom - rect.top - size) / 2,
+                    size,
+                    icon,
+                    text,
+                    fill,
+                );
+                rect.left += space;
+                flags = 0x24;
+            }
+            if !label.is_empty() {
                 DrawTextW(
                     item.dc,
                     label.as_ptr(),
                     label.len() as i32,
-                    &mut extent,
-                    0x420,
+                    &mut rect,
+                    flags,
                 );
-                let space = self.px(22);
-                rect.left += ((rect.right - rect.left - extent.right - space) / 2).max(0);
-                SelectObject(item.dc, self.style.icons.get());
-                DrawTextW(item.dc, &glyph, 1, &mut rect, 0x24);
-                SelectObject(item.dc, self.font());
-                rect.left += space;
-                flags = 0x24;
             }
-            DrawTextW(
-                item.dc,
-                label.as_ptr(),
-                label.len() as i32,
-                &mut rect,
-                flags,
-            );
             SelectObject(item.dc, old);
         }
     }
@@ -287,6 +387,86 @@ pub(super) unsafe extern "system" fn button_proc(
             }
             0x0082 => {
                 RemoveWindowSubclass(window, button_proc, id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(window, message, wparam, lparam)
+    }
+}
+
+unsafe fn paint_status(app: &App, window: Handle, dc: Handle) {
+    unsafe {
+        let mut area: Rect = std::mem::zeroed();
+        GetClientRect(window, &mut area);
+        let (brush, color) = if app.dark.get() {
+            (app.background, DARK_TEXT)
+        } else {
+            (GetSysColorBrush(15), GetSysColor(18))
+        };
+        FillRect(dc, &area, brush);
+        SetBkMode(dc, 1);
+        SetTextColor(dc, color);
+        let old_font = SelectObject(dc, app.font());
+        let label = String::from_utf16_lossy(&window_text(window));
+        let mut remaining = label.as_str();
+        while !remaining.is_empty() && area.left < area.right {
+            let end = remaining
+                .find(char::is_whitespace)
+                .unwrap_or(remaining.len());
+            let word = &remaining[..end];
+            let part = word.trim_matches(['(', ')']);
+            let numeric = part.bytes().any(|byte| byte.is_ascii_digit())
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || b".,%+-".contains(&byte));
+            let end_with_space = end
+                + remaining[end..]
+                    .find(|character: char| !character.is_whitespace())
+                    .unwrap_or(remaining.len() - end);
+            let text: Vec<u16> = remaining[..end_with_space].encode_utf16().collect();
+            if numeric {
+                app.select_numeric_font(dc, &text);
+            } else {
+                SelectObject(dc, app.font());
+            }
+            let mut size = Point { x: 0, y: 0 };
+            GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size);
+            let mut bounds = Rect { ..area };
+            DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut bounds, 0x8824);
+            area.left += size.x;
+            remaining = &remaining[end_with_space..];
+        }
+        SelectObject(dc, old_font);
+    }
+}
+
+pub(super) unsafe extern "system" fn status_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    id: usize,
+    data: usize,
+) -> isize {
+    unsafe {
+        let app = &*(data as *const App);
+        match message {
+            0x0082 => {
+                RemoveWindowSubclass(window, status_proc, id);
+            }
+            0x0014 => return 1, // WM_ERASEBKGND
+            0x000f => {
+                let mut paint: Paint = std::mem::zeroed();
+                let dc = BeginPaint(window, &mut paint);
+                if dc != 0 {
+                    paint_status(app, window, dc);
+                    EndPaint(window, &paint);
+                }
+                return 0;
+            }
+            0x0318 => {
+                paint_status(app, window, wparam as Handle);
+                return 0;
             }
             _ => {}
         }

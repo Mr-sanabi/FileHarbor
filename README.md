@@ -23,8 +23,9 @@ the restart. The scanner opens the NTFS volume for read-only access.
 .\rust-native\target\release\fileharbor-native-rust.exe
 ```
 
-Choose **Browse…**, then choose a local NTFS drive or folder and click
-**Scan / Refresh**. The folder picker runs with ordinary Explorer permissions.
+Open **Select location** and choose a local NTFS drive under **Drives** or
+choose a folder under **Directory**, then click **Scan** or **Refresh**.
+The folder picker runs with ordinary Explorer permissions.
 To start immediately at a known path:
 
 ```powershell
@@ -46,10 +47,10 @@ when the operation ends.
   are listed for size reporting and counted separately as skipped in duplicate
   searches. Windows Shell actions are disabled for WOF files.
 - Right-click a tree or result row, or press Shift+F10, for the classic
-  Windows Shell menu. **Show in Explorer** opens the containing folder or
-  selects the file. Shell actions run with the ordinary Explorer token.
-- Use **Light theme** or **Dark theme** to change the window while keeping
-  the current result.
+  Windows Shell menu. **Show in Explorer** in the **More actions** menu opens
+  the containing folder or selects the file. Shell actions run with the
+  ordinary Explorer token.
+- Use the theme icon to change the window while keeping the current result.
 
 ## Verify
 

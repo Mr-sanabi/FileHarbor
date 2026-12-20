@@ -1,11 +1,10 @@
 use super::{
     c_void, scan, send, wide, App, CreateParams, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    DisplayInfo, EnableWindow, GetClientRect, GetStockObject, GetWindowLongPtrW, Handle,
-    IsDialogMessageW, ListColumn, ListItem, LoadCursorW, Message, MessageBoxW, MoveWindow,
-    Notification, Rect, RegisterClassW, SetFocus, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    WindowClass, GWLP_USERDATA, LVM_FIRST, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
-    WM_NCCREATE, WM_NOTIFY, WM_SETFONT, WM_SIZE, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP,
-    WS_VISIBLE,
+    DisplayInfo, EnableWindow, GetClientRect, GetWindowLongPtrW, Handle, IsDialogMessageW,
+    ListColumn, ListItem, LoadCursorW, Message, MessageBoxW, MoveWindow, Notification, Rect,
+    RegisterClassW, SetFocus, SetWindowLongPtrW, ShowWindow, TranslateMessage, WindowClass,
+    GWLP_USERDATA, LVM_FIRST, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_NCCREATE,
+    WM_NOTIFY, WM_SETFONT, WM_SIZE, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
 };
 use std::path::PathBuf;
 use std::ptr;
@@ -42,6 +41,26 @@ pub(super) unsafe fn register(instance: Handle) -> bool {
 }
 
 impl App {
+    pub(super) unsafe fn update_changed_fonts(&self) {
+        let window = self.changed_window.get();
+        if window != 0 {
+            unsafe {
+                let list = GetDlgItem(window, FILES);
+                send(list, WM_SETFONT, self.font() as usize, 1);
+                let header = send(list, LVM_FIRST + 31, 0, 0);
+                send(header, WM_SETFONT, self.medium_font() as usize, 1);
+                for id in [REVEAL, RECHECK, CLOSE] {
+                    send(
+                        GetDlgItem(window, id),
+                        WM_SETFONT,
+                        self.medium_font() as usize,
+                        1,
+                    );
+                }
+            }
+        }
+    }
+
     pub(super) fn changed_count(&self) -> usize {
         self.results
             .borrow()
@@ -137,7 +156,6 @@ unsafe fn create_controls(window: Handle, app: &App) -> bool {
                 app.instance,
                 ptr::null(),
             );
-            send(handle, WM_SETFONT, GetStockObject(17) as usize, 1);
             handle
         };
         let list = control(
@@ -153,6 +171,7 @@ unsafe fn create_controls(window: Handle, app: &App) -> bool {
         if [list, reveal, recheck, close].contains(&0) {
             return false;
         }
+        app.update_changed_fonts();
         let path = wide("Path");
         let column = ListColumn {
             mask: 6,

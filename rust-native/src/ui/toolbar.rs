@@ -1,7 +1,9 @@
 use super::*;
 
-pub(super) const DRIVE_BASE: usize = 200;
-pub(super) const DRIVE_LAST: usize = DRIVE_BASE + 25;
+const PICK_DIRECTORY: usize = 27;
+const MENU_DISABLED: u32 = 0x0001; // MF_GRAYED
+const MENU_CHECKED: u32 = 0x0008;
+const MENU_SEPARATOR: u32 = 0x0800;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -99,45 +101,12 @@ impl App {
         self.search(SearchMode::Extension(extension));
     }
 
-    pub(super) unsafe fn create_drives(&self) -> bool {
-        let mask = GetLogicalDrives();
-        let mut drives = [0; 26];
-        for (index, slot) in drives.iter_mut().enumerate() {
-            if mask & (1 << index) == 0 {
-                continue;
-            }
-            let root = drive_path(index);
-            if matches!(GetDriveTypeW(wide(&root).as_ptr()), 2 | 3) {
-                *slot = self.button(&root[..2], DRIVE_BASE + index);
-                if *slot == 0 {
-                    return false;
-                }
-            }
-        }
-        self.drives.set(drives);
-        true
-    }
-    pub(super) unsafe fn select_drive(&self, id: usize) {
-        let index = id - DRIVE_BASE;
-        if self.drives.get()[index] == 0
-            || self.job.borrow().is_some()
-            || self.folder_dialog.borrow().is_some()
-        {
+    pub(super) unsafe fn location_menu(&self) {
+        if self.scan_cancellation().is_some() || self.folder_dialog.borrow().is_some() {
             return;
         }
-        let controls = self.controls.get();
-        SetWindowTextW(controls.edit, wide(&drive_path(index)).as_ptr());
-        SetFocus(controls.scan);
-    }
-    pub(super) unsafe fn refresh_drives(&self) {
-        let path = self.path();
-        let view = self.view.borrow();
-        let refresh = view.tree.is_some() && view.root == path;
-        SetWindowTextW(
-            self.controls.get().scan,
-            wide(if refresh { "Refresh" } else { "Scan" }).as_ptr(),
-        );
-        let letter = path
+        let current_drive = self
+            .path()
             .components()
             .next()
             .and_then(|component| match component {
@@ -149,12 +118,128 @@ impl App {
                 },
                 _ => None,
             });
-        self.drive_letter.set(letter);
-        let enabled = self.job.borrow().is_none() && self.folder_dialog.borrow().is_none();
-        for button in self.drives.get().into_iter().filter(|&b| b != 0) {
-            EnableWindow(button, enabled as i32);
-            InvalidateRect(button, ptr::null(), 1);
+        let menu = CreatePopupMenu();
+        if menu == 0 {
+            return;
         }
+        AppendMenuW(menu, MENU_DISABLED, 0, wide("Drives").as_ptr());
+        let mask = GetLogicalDrives();
+        let mut available = 0;
+        for index in 0..26 {
+            let bit = 1 << index;
+            if mask & bit == 0 {
+                continue;
+            }
+            let root = drive_path(index);
+            if matches!(GetDriveTypeW(wide(&root).as_ptr()), 2 | 3) {
+                available |= bit;
+                let flags = if current_drive == Some(b'A' + index as u8) {
+                    MENU_CHECKED
+                } else {
+                    0
+                };
+                AppendMenuW(menu, flags, index + 1, wide(&root).as_ptr());
+            }
+        }
+        if available == 0 {
+            AppendMenuW(menu, MENU_DISABLED, 0, wide("No local drives").as_ptr());
+        }
+        AppendMenuW(menu, MENU_SEPARATOR, 0, ptr::null());
+        AppendMenuW(menu, MENU_DISABLED, 0, wide("Directory").as_ptr());
+        AppendMenuW(menu, 0, PICK_DIRECTORY, wide("Choose folder…").as_ptr());
+        let controls = self.controls.get();
+        match self.show_popup(menu, controls.location) as usize {
+            PICK_DIRECTORY => self.browse(),
+            choice @ 1..=26 if available & (1 << (choice - 1)) != 0 => {
+                SetWindowTextW(controls.edit, wide(&drive_path(choice - 1)).as_ptr());
+                SetFocus(controls.scan);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) unsafe fn more_menu(&self) {
+        let menu = CreatePopupMenu();
+        if menu == 0 {
+            return;
+        }
+        let selected = self.selected();
+        let node = selected.and_then(|index| self.node_id(index));
+        let can_reveal = node.is_some_and(|id| {
+            self.view
+                .borrow()
+                .tree
+                .as_ref()
+                .is_some_and(|tree| !tree.nodes[id].wof)
+        });
+        AppendMenuW(
+            menu,
+            if can_reveal { 0 } else { MENU_DISABLED },
+            1,
+            wide("Show in Explorer").as_ptr(),
+        );
+        let generation = self.scan_generation.get();
+        if self.show_popup(menu, self.controls.get().more) == 1
+            && can_reveal
+            && generation == self.scan_generation.get()
+        {
+            if let Some(index) = self
+                .selected()
+                .filter(|&index| Some(index) == selected && self.node_id(index) == node)
+            {
+                self.shell_action(index, None, true);
+            }
+        }
+    }
+
+    pub(super) fn scan_cancellation(&self) -> Option<bool> {
+        self.job
+            .borrow()
+            .as_ref()
+            .map(|job| job.cancel.load(Ordering::Relaxed))
+            .or_else(|| {
+                self.search_job
+                    .borrow()
+                    .as_ref()
+                    .map(|job| job.cancel.load(Ordering::Relaxed))
+            })
+    }
+
+    pub(super) unsafe fn scan_button(&self) {
+        match self.scan_cancellation() {
+            None => self.start(),
+            Some(false) => self.stop(),
+            Some(true) => {}
+        }
+    }
+
+    pub(super) unsafe fn update_scan_button(&self) {
+        let scan = self.controls.get().scan;
+        if scan == 0 {
+            return;
+        }
+        let cancellation = self.scan_cancellation();
+        let label = match cancellation {
+            Some(true) => "Stopping…",
+            Some(false) => "Stop",
+            None => {
+                let view = self.view.borrow();
+                if view.tree.is_some() && view.root == self.path() {
+                    "Refresh"
+                } else {
+                    "Scan"
+                }
+            }
+        };
+        let label = wide(label);
+        if window_text(scan) != label[..label.len() - 1] {
+            SetWindowTextW(scan, label.as_ptr());
+            InvalidateRect(scan, ptr::null(), 0);
+        }
+        EnableWindow(
+            scan,
+            i32::from(cancellation != Some(true) && self.folder_dialog.borrow().is_none()),
+        );
     }
 
     pub(super) unsafe fn toolbar(&self, width: i32) -> i32 {
@@ -163,8 +248,6 @@ impl App {
         let gap = self.px(6);
         let h = self.px(30);
         let right = width - pad;
-        let mut x = pad;
-        let mut y = pad;
         let place = |control, x, y, w| {
             let inset = if control == c.edit || control == c.extension {
                 self.px(3)
@@ -173,95 +256,66 @@ impl App {
             };
             MoveWindow(control, x, y + inset, w, h - 2 * inset, 1);
         };
-        let actions = [(c.browse, 108), (c.scan, 105), (c.stop, 76), (c.theme, 113)];
-        let action_width = actions.iter().map(|&(_, w)| self.px(w) + gap).sum::<i32>();
-        for button in self.drives.get().into_iter().filter(|&b| b != 0) {
-            let w = self.px(58);
-            if x + w > right {
-                x = pad;
-                y += h + gap;
-            }
-            place(button, x, y, w);
-            x += w + gap;
-        }
-        if x + self.px(146) + action_width > right {
-            if right - x < self.px(146) {
-                x = pad;
-                y += h + gap;
-            }
-            place(c.edit, x, y, (right - x).max(0));
-            x = pad;
-            y += h + gap;
-        } else {
-            place(c.edit, x, y, right - x - action_width);
-            x = right - action_width + gap;
-        }
-        for (button, dip) in actions {
-            let w = self.px(dip);
-            place(button, x, y, w);
-            x += w + gap;
-        }
-        x = pad;
-        y += h + gap;
-        let views = [(c.back, 78), (c.images, 95), (c.duplicates, 119)];
-        let filter = [(c.extension_menu, 106), (c.extension, 108), (c.filter, 78)];
+        let location_width = self.px(158);
+        let scan_width = self.px(112);
+        let icon_width = self.px(34);
+        let more_x = right - icon_width;
+        let theme_x = more_x - icon_width - gap;
+        let scan_x = theme_x - self.px(12) - scan_width;
+        let path_x = pad + location_width + gap;
+        place(c.location, pad, pad, location_width);
+        place(c.edit, path_x, pad, (scan_x - gap - path_x).max(0));
+        place(c.scan, scan_x, pad, scan_width);
+        place(c.theme, theme_x, pad, icon_width);
+        place(c.more, more_x, pad, icon_width);
+
+        let views = [
+            (c.back, 78),
+            (c.images, 95),
+            (c.duplicates, 119),
+            (c.changed, 176),
+        ];
+        let views = &views[..if self.changed_count() == 0 { 3 } else { 4 }];
         let custom = self.extension_choice.get() == Some(ExtensionChoice::Custom);
-        let visible = |control| control != c.extension || custom;
-        let context = [(c.columns, 94), (c.reveal, 158)];
-        for group in [&views[..], &filter[..], &context[..]] {
-            let total = group
+        let filters = [
+            (c.extension_menu, 106),
+            (c.extension, if custom { 108 } else { 0 }),
+            (c.filter, 78),
+            (c.columns, 94),
+        ];
+        let group_width = |group: &[(Handle, i32)]| {
+            group
                 .iter()
-                .filter(|&&(control, _)| visible(control))
-                .map(|&(_, w)| self.px(w) + gap)
+                .filter(|&&(_, dip)| dip != 0)
+                .map(|&(_, dip)| self.px(dip) + gap)
                 .sum::<i32>()
-                - gap;
-            if x + total > right {
-                x = pad;
-                y += h + gap;
-            }
-            for &(button, dip) in group.iter().filter(|&&(control, _)| visible(control)) {
+                - gap
+        };
+        let place_group = |group: &[(Handle, i32)], mut x, y| {
+            for &(control, dip) in group.iter().filter(|&&(_, dip)| dip != 0) {
                 let w = self.px(dip);
-                place(button, x, y, w);
+                place(control, x, y, w);
                 x += w + gap;
             }
-            x += self.px(12);
-        }
-        if self.changed_count() != 0 {
-            let w = self.px(176);
-            if x + w > right {
-                x = pad;
-                y += h + gap;
-            }
-            place(c.changed, x, y, w);
-        }
-        y + h + self.px(10)
+        };
+        let views_y = pad + h + self.px(10);
+        let filters_x = right - group_width(&filters);
+        let filters_y = if filters_x >= pad + group_width(views) + self.px(16) {
+            views_y
+        } else {
+            views_y + h + gap
+        };
+        place_group(views, pad, views_y);
+        place_group(&filters, filters_x, filters_y);
+        filters_y + h + self.px(10)
     }
 
     pub(super) fn active_action(&self, id: usize) -> bool {
         match id {
-            DRIVE_BASE..=DRIVE_LAST => {
-                self.drive_letter.get() == Some(b'A' + (id - DRIVE_BASE) as u8)
-            }
             ID_BACK | ID_IMAGES | ID_DUPLICATES | ID_FILTER => {
                 self.results.borrow().as_ref().map_or(ID_BACK, |r| r.action) == id
             }
             _ => false,
         }
     }
-}
-
-// Segoe MDL2 Assets, always accompanied by a text label.
-pub(super) fn glyph(id: usize) -> Option<u16> {
-    Some(match id {
-        DRIVE_BASE..=DRIVE_LAST => 0xeda2,
-        ID_BROWSE => 0xe8da,
-        ID_SCAN => 0xe72c,
-        ID_STOP => 0xe71a,
-        ID_BACK => 0xe8fd,
-        ID_IMAGES => 0xeb9f,
-        ID_DUPLICATES => 0xe8c8,
-        ID_FILTER => 0xe721,
-        ID_REVEAL => 0xe8a7,
-        _ => return None,
-    })
 }

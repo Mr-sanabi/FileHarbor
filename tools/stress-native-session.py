@@ -137,30 +137,33 @@ def main(executable, rounds):
         process_handle = checked(open_process(0x410, False, app.pid))
         window = wait(lambda: find_window(app.pid), "FileHarbor window", 15)
         def find_controls():
-            controls = tuple(control(window, item) for item in (102, 103, 104, 106))
+            controls = tuple(control(window, item) for item in (102, 104, 106))
             return controls if all(controls) else None
 
-        scan, stop, path, status = wait(find_controls, "FileHarbor controls", 15)
+        scan, path, status = wait(find_controls, "FileHarbor controls", 15)
 
         def record(cycle, phase, seconds=None):
             entry = measure(process_handle, app.pid)
             print(json.dumps(dict(pid=app.pid, cycle=cycle, phase=phase, seconds=seconds,
                                   status=text(status), **entry)), flush=True)
 
+        def scan_ready():
+            return enabled(scan) and text(scan) in ("Scan", "Refresh")
+
         def run_scan(root, cancel=False):
-            assert enabled(scan) and not enabled(stop), text(status)
+            assert scan_ready(), text(status)
             buffer = C.create_unicode_buffer(root)
             message(path, 0xC, 0, C.addressof(buffer))
             started = monotonic()
             checked(post(window, 0x111, 102, scan))
-            wait(lambda: enabled(stop), f"scan started for {root}", 8)
+            wait(lambda: enabled(scan) and text(scan) == "Stop", f"scan started for {root}", 8)
             if cancel:
                 # Let the worker enter the actual scan, then measure the Stop response.
                 sleep(0.5)
-                assert enabled(stop), text(status)
+                assert enabled(scan) and text(scan) == "Stop", text(status)
                 started = monotonic()
-                checked(post(window, 0x111, 103, stop))
-            wait(lambda: enabled(scan) and not enabled(stop), f"scan ended for {root}")
+                checked(post(window, 0x111, 102, scan))
+            wait(scan_ready, f"scan ended for {root}")
             elapsed = monotonic() - started
             expected = "Stopped" if cancel else " files"
             assert expected in text(status) and text(path) == root, (root, text(status))

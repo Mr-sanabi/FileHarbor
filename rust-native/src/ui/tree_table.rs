@@ -509,6 +509,9 @@ impl App {
             }
             let text = self.text(index, column as i32);
             if cell.left < cell.right {
+                if column != 0 && text.iter().any(|&unit| (48..=57).contains(&unit)) {
+                    self.select_numeric_font(dc, &text);
+                }
                 DrawTextW(
                     dc,
                     text.as_ptr(),

@@ -1,8 +1,8 @@
 mod changed;
+mod icons;
 mod style;
 mod toolbar;
 mod tree_table;
-use toolbar::{DRIVE_BASE, DRIVE_LAST};
 const ID_COLUMNS: usize = 115;
 
 use crate::benchmark::Events;
@@ -40,9 +40,8 @@ const WS_VISIBLE: u32 = 0x10000000;
 const WS_TABSTOP: u32 = 0x00010000;
 const WS_EX_CLIENTEDGE: u32 = 0x00000200;
 const LVM_FIRST: u32 = 0x1000;
-const ID_BROWSE: usize = 101;
+const ID_LOCATION: usize = 101;
 const ID_SCAN: usize = 102;
-const ID_STOP: usize = 103;
 const ID_PATH: usize = 104;
 const ID_TREE: usize = 105;
 const ID_STATUS: usize = 106;
@@ -53,7 +52,7 @@ const ID_FILTER: usize = 109;
 const ID_IMAGES: usize = 110;
 const ID_DUPLICATES: usize = 111;
 const ID_BACK: usize = 112;
-const ID_REVEAL: usize = 113;
+const ID_MORE: usize = 113;
 const ID_CHANGED: usize = 114;
 const TIMER: usize = 1;
 const SEARCH_TIMER: usize = 2;
@@ -308,9 +307,8 @@ unsafe extern "system" {
 #[derive(Clone, Copy, Default)]
 struct Controls {
     edit: Handle,
-    browse: Handle,
+    location: Handle,
     scan: Handle,
-    stop: Handle,
     list: Handle,
     status: Handle,
     theme: Handle,
@@ -320,7 +318,7 @@ struct Controls {
     images: Handle,
     duplicates: Handle,
     back: Handle,
-    reveal: Handle,
+    more: Handle,
     changed: Handle,
     columns: Handle,
 }
@@ -615,8 +613,6 @@ struct App {
     background: Handle,
     surface: Handle,
     style: style::Style,
-    drives: Cell<[Handle; 26]>,
-    drive_letter: Cell<Option<u8>>,
     extension_choice: Cell<Option<toolbar::ExtensionChoice>>,
     table: tree_table::Table,
     images_initialized: Cell<bool>,
@@ -741,15 +737,15 @@ impl App {
 
     unsafe fn create_controls(&self) -> bool {
         unsafe {
-            if !self.create_drives() {
-                return false;
-            }
             let controls = Controls {
+                location: self.button("Select location ▾", ID_LOCATION),
                 edit: self.control("Edit", "", WS_TABSTOP | 0x0080, WS_EX_CLIENTEDGE, ID_PATH),
-                browse: self.button("Browse…", ID_BROWSE),
                 scan: self.button("Scan", ID_SCAN),
-                stop: self.button("Stop", ID_STOP),
                 theme: self.button("Light theme", ID_THEME),
+                more: self.button("More actions", ID_MORE),
+                back: self.button("Files", ID_BACK),
+                images: self.button("Images", ID_IMAGES),
+                duplicates: self.button("Duplicates", ID_DUPLICATES),
                 extension_menu: self.button("Extension ▾", ID_EXTENSION_MENU),
                 extension: self.control(
                     "Edit",
@@ -759,10 +755,6 @@ impl App {
                     ID_EXTENSION,
                 ),
                 filter: self.button("Find", ID_FILTER),
-                images: self.button("Images", ID_IMAGES),
-                duplicates: self.button("Duplicates", ID_DUPLICATES),
-                back: self.button("Files", ID_BACK),
-                reveal: self.button("Show in Explorer", ID_REVEAL),
                 columns: self.button("Columns ▾", ID_COLUMNS),
                 changed: self.button("Changed files", ID_CHANGED),
                 list: self.control(
@@ -776,19 +768,17 @@ impl App {
             };
             if [
                 controls.edit,
-                controls.browse,
+                controls.location,
                 controls.scan,
-                controls.stop,
                 controls.list,
                 controls.status,
                 controls.theme,
-                controls.extension_menu,
                 controls.extension_menu,
                 controls.extension,
                 controls.images,
                 controls.duplicates,
                 controls.back,
-                controls.reveal,
+                controls.more,
                 controls.changed,
                 controls.columns,
             ]
@@ -797,6 +787,12 @@ impl App {
                 return false;
             }
             self.controls.set(controls);
+            SetWindowSubclass(
+                controls.status,
+                style::status_proc,
+                1,
+                self as *const App as usize,
+            );
             ShowWindow(controls.extension, 0);
             SetWindowTextW(controls.edit, path_wide(&self.initial_path).as_ptr());
             send(
@@ -805,7 +801,6 @@ impl App {
                 1,
                 wide("Extension (e.g. jpg)").as_ptr() as isize,
             );
-            EnableWindow(controls.stop, 0);
             send(controls.list, 0x2005, 1, 0);
             send(controls.list, LVM_FIRST + 54, 0, 0x14420);
             self.row_height();
@@ -875,7 +870,6 @@ impl App {
             let window = self.window.get();
             let header = send(controls.list, LVM_FIRST + 31, 0, 0);
             apply_system_theme(window, controls.list, header, dark);
-            self.refresh_drives();
             let surface = if dark != 0 {
                 DARK_SURFACE
             } else {
@@ -902,15 +896,14 @@ impl App {
                 controls.extension,
                 controls.list,
                 controls.status,
-                controls.browse,
+                controls.location,
                 controls.scan,
-                controls.stop,
                 controls.theme,
                 controls.filter,
                 controls.images,
                 controls.duplicates,
                 controls.back,
-                controls.reveal,
+                controls.more,
                 controls.changed,
                 controls.columns,
             ] {
@@ -942,7 +935,7 @@ impl App {
 
     unsafe fn browse(&self) {
         unsafe {
-            if self.job.borrow().is_some() || self.folder_dialog.borrow().is_some() {
+            if self.scan_cancellation().is_some() || self.folder_dialog.borrow().is_some() {
                 return;
             }
             let window = self.window.get();
@@ -953,10 +946,7 @@ impl App {
             match crate::shell::Browse::start(window, &self.path()) {
                 Ok(dialog) => {
                     self.folder_dialog.replace(Some(dialog));
-                    self.refresh_drives();
-                    let controls = self.controls.get();
-                    EnableWindow(controls.browse, 0);
-                    EnableWindow(controls.scan, 0);
+                    self.update_actions();
                 }
                 Err(error) => {
                     KillTimer(window, BROWSE_TIMER);
@@ -981,10 +971,7 @@ impl App {
         self.folder_dialog.replace(None);
         unsafe {
             KillTimer(self.window.get(), BROWSE_TIMER);
-            self.refresh_drives();
             let controls = self.controls.get();
-            EnableWindow(controls.browse, 1);
-            EnableWindow(controls.scan, i32::from(self.search_job.borrow().is_none()));
             match result {
                 Ok(Some(path)) => {
                     SetWindowTextW(controls.edit, path_wide(&path).as_ptr());
@@ -992,6 +979,8 @@ impl App {
                 Ok(None) => {}
                 Err(error) => self.status(&error),
             }
+            self.update_actions();
+            SetFocus(controls.location);
         }
     }
 
@@ -1005,7 +994,7 @@ impl App {
             }
             let root = self.path();
             if root.as_os_str().is_empty() {
-                self.status("Enter or browse to a folder first.");
+                self.status("Enter a path or use Select location first.");
                 return;
             }
             let reader = if self.reader == "raw" {
@@ -1102,13 +1091,8 @@ impl App {
             self.update_columns();
             self.update_rows();
             self.status(&format!("{} · Scanning · 0.0 s", self.reader_label()));
-            EnableWindow(controls.scan, 0);
-            EnableWindow(controls.edit, 0);
-            self.refresh_drives();
-            EnableWindow(controls.browse, 0);
-            EnableWindow(controls.stop, 1);
             self.update_actions();
-            SetFocus(controls.stop);
+            SetFocus(controls.scan);
         }
     }
 
@@ -1142,7 +1126,7 @@ impl App {
         if let Some(job) = self.search_job.borrow().as_ref() {
             job.cancel.store(true, Ordering::Relaxed);
         }
-        unsafe { EnableWindow(self.controls.get().stop, 0) };
+        unsafe { self.update_scan_button() };
     }
 
     unsafe fn poll(&self) {
@@ -1181,14 +1165,10 @@ impl App {
         let controls = self.controls.get();
         unsafe {
             KillTimer(self.window.get(), TIMER);
-            EnableWindow(controls.scan, 1);
-            EnableWindow(controls.edit, 1);
-            self.refresh_drives();
-            EnableWindow(controls.browse, 1);
-            EnableWindow(controls.stop, 0);
             let summary = format!("{} · scan {:.3} s", self.reader_label(), result.seconds);
             if cancelled {
                 self.status(&format!("{summary} · Stopped"));
+                self.update_actions();
                 SetFocus(controls.scan);
                 self.finish_benchmark(Err("Scan stopped"));
                 return;
@@ -1201,7 +1181,6 @@ impl App {
                         .map_or((0, 0), |node| (node.files, node.folders));
                     let (errors, skipped) = (tree.errors, tree.skipped);
                     self.view.borrow_mut().show(tree, job.root);
-                    self.refresh_drives();
                     self.update_rows();
                     self.select_row(0);
                     let status = format!("{summary} · {files} files · {folders} folders · {errors} errors · {skipped} skipped");
@@ -1218,6 +1197,7 @@ impl App {
                 Err(error) => {
                     let error = crate::explain_scan_error(error);
                     self.status(&format!("{summary} · {error}"));
+                    self.update_actions();
                     SetFocus(controls.edit);
                     self.finish_benchmark(Err(&error));
                 }
@@ -1303,20 +1283,15 @@ impl App {
             let controls = self.controls.get();
             let busy = self.job.borrow().is_some() || self.search_job.borrow().is_some();
             let in_tree = self.results.borrow().is_none();
-            let can_reveal = self
-                .selected()
-                .and_then(|index| self.node_id(index))
-                .is_some_and(|id| {
-                    self.view
-                        .borrow()
-                        .tree
-                        .as_ref()
-                        .is_some_and(|tree| !tree.nodes[id].wof)
-                });
-            let can_search = !busy && self.view.borrow().tree.is_some();
+            let available = !busy && self.folder_dialog.borrow().is_none();
+            self.update_scan_button();
+            for control in [controls.location, controls.edit] {
+                EnableWindow(control, i32::from(available));
+            }
+            let can_search = available && self.view.borrow().tree.is_some();
             for control in [
+                controls.extension_menu,
                 controls.extension,
-                controls.filter,
                 controls.images,
                 controls.duplicates,
             ] {
@@ -1326,8 +1301,7 @@ impl App {
                 controls.filter,
                 i32::from(can_search && self.extension_choice.get().is_some()),
             );
-            EnableWindow(controls.back, i32::from(!busy && !in_tree));
-            EnableWindow(controls.reveal, i32::from(can_reveal));
+            EnableWindow(controls.back, i32::from(available && !in_tree));
             let changed = self.changed_count();
             if changed != 0 {
                 SetWindowTextW(
@@ -1336,7 +1310,7 @@ impl App {
                 );
             }
             ShowWindow(controls.changed, if changed == 0 { 0 } else { 8 });
-            EnableWindow(controls.changed, i32::from(!busy && changed != 0));
+            EnableWindow(controls.changed, i32::from(available && changed != 0));
         }
     }
 
@@ -1421,7 +1395,7 @@ impl App {
                     .map(Results::from_duplicates)
             }) {
                 self.close_changed_window();
-                SetFocus(self.controls.get().stop);
+                SetFocus(self.controls.get().scan);
             }
         }
     }
@@ -1457,10 +1431,8 @@ impl App {
                 phase,
             }));
             let controls = self.controls.get();
-            EnableWindow(controls.scan, 0);
-            EnableWindow(controls.stop, 1);
-            SetFocus(controls.stop);
             self.update_actions();
+            SetFocus(controls.scan);
             self.status(&format!("{phase} · 0.0 s"));
             true
         }
@@ -1493,11 +1465,6 @@ impl App {
             self.search_job.replace(None);
             KillTimer(self.window.get(), SEARCH_TIMER);
             let controls = self.controls.get();
-            EnableWindow(
-                controls.scan,
-                i32::from(self.folder_dialog.borrow().is_none()),
-            );
-            EnableWindow(controls.stop, 0);
             if cancelled {
                 self.status("Search stopped.");
             } else {
@@ -1968,7 +1935,7 @@ unsafe fn paint_header(app: &App, header: Handle, dc: Handle) {
                 LIGHT_TEXT
             },
         );
-        let font = SelectObject(dc, app.font());
+        let font = SelectObject(dc, app.medium_font());
         let list = app.controls.get().list;
         for index in 0..6 {
             let mut rect: Rect = std::mem::zeroed();
@@ -2118,11 +2085,9 @@ unsafe extern "system" fn window_proc(
                     app.notify(lparam)
                 }
                 WM_COMMAND => match wparam & 0xffff {
-                    DRIVE_BASE..=DRIVE_LAST => app.select_drive(wparam & 0xffff),
-                    ID_PATH if wparam >> 16 == 0x300 => app.refresh_drives(),
-                    ID_BROWSE => app.browse(),
-                    ID_SCAN => app.start(),
-                    ID_STOP => app.stop(),
+                    ID_PATH if wparam >> 16 == 0x300 => app.update_scan_button(),
+                    ID_LOCATION => app.location_menu(),
+                    ID_SCAN => app.scan_button(),
                     ID_THEME => {
                         app.dark.set(!app.dark.get());
                         app.apply_theme();
@@ -2134,11 +2099,7 @@ unsafe extern "system" fn window_proc(
                     ID_COLUMNS => app.columns_menu(),
                     ID_BACK => app.back_to_tree(),
                     ID_CHANGED => app.open_changed_window(),
-                    ID_REVEAL => {
-                        if let Some(index) = app.selected() {
-                            app.shell_action(index, None, true);
-                        }
-                    }
+                    ID_MORE => app.more_menu(),
                     _ => {}
                 },
                 WM_DESTROY => {
@@ -2242,8 +2203,6 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             background: CreateSolidBrush(DARK_BACKGROUND),
             surface: CreateSolidBrush(DARK_SURFACE),
             style,
-            drives: Cell::new([0; 26]),
-            drive_letter: Cell::new(None),
             extension_choice: Cell::new(None),
             table: Default::default(),
             images_initialized: Cell::new(false),
