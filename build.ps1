@@ -1,10 +1,13 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$TargetDirectory = (Join-Path $PSScriptRoot 'rust-native\target')
+    [string]$TargetDirectory
 )
 
 $ErrorActionPreference = 'Stop'
+if (!$PSBoundParameters.ContainsKey('TargetDirectory')) {
+    $TargetDirectory = Join-Path $PSScriptRoot 'rust-native\target'
+}
 $cargo = Get-Command cargo -CommandType Application -ErrorAction Stop
 $manifest = Join-Path $PSScriptRoot 'rust-native\Cargo.toml'
 $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDirectory)
