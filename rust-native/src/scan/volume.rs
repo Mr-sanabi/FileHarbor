@@ -12,6 +12,8 @@ use super::{check_cancelled, measure_read, Reader, Result, INDEX_MASK};
 
 const VOLUME_DATA: u32 = 0x90064;
 const FILE_RECORD: u32 = 0x90068;
+// NTFS supports at most 2^32 - 1 files. Memory limits used records separately.
+const MAX_RECORDS: u64 = u32::MAX as u64;
 const BATCH: usize = 1024 * 1024;
 const BLOCKED: u32 = 0x400 | 0x1000 | 0x40000 | 0x400000;
 const OPEN_REPARSE_NO_RECALL: u32 = 0x00300000;
@@ -20,6 +22,7 @@ type Handle = *mut c_void;
 
 #[link(name = "kernel32")]
 extern "system" {
+    fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
     fn CreateFileW(
         path: *const u16,
@@ -78,6 +81,29 @@ extern "system" {
         reserved: *mut c_void,
         sort_handle: isize,
     ) -> i32;
+}
+
+#[repr(C)]
+struct MemoryStatus {
+    size: u32,
+    load: u32,
+    total_physical: u64,
+    available_physical: u64,
+    total_commit: u64,
+    available_commit: u64,
+    total_virtual: u64,
+    available_virtual: u64,
+    available_extended_virtual: u64,
+}
+
+/// Memory that can be used without paging, or `None` when Windows cannot report it.
+pub(super) fn available_memory() -> Option<u64> {
+    // Every field is an integer, so a zeroed structure is valid.
+    let mut status: MemoryStatus = unsafe { std::mem::zeroed() };
+    status.size = size_of::<MemoryStatus>() as u32;
+    // The size field describes the live output structure.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0)
+        .then(|| status.available_physical.min(status.available_commit))
 }
 
 #[repr(C)]
@@ -286,7 +312,7 @@ impl Geometry {
             || geometry.start == 0
             || geometry.start >= geometry.clusters
             || geometry.valid % geometry.record as u64 != 0
-            || !(6..=2_000_000).contains(&geometry.count())
+            || !(6..=MAX_RECORDS).contains(&geometry.count())
             || geometry.clusters.checked_mul(geometry.cluster).is_none()
         {
             return Err("Unsupported geometry, NTFS version or oversized MFT".into());
@@ -631,6 +657,38 @@ impl Volume {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn geometry_reply(records: u64) -> Vec<u8> {
+        let mut data = vec![0; 128];
+        let mut write =
+            |offset: usize, bytes: &[u8]| data[offset..offset + bytes.len()].copy_from_slice(bytes);
+        write(16, &(1u64 << 40).to_le_bytes());
+        write(40, &512u32.to_le_bytes());
+        write(44, &4096u32.to_le_bytes());
+        write(48, &1024u32.to_le_bytes());
+        write(56, &(records * 1024).to_le_bytes());
+        write(64, &786_432u64.to_le_bytes());
+        write(96, &32u32.to_le_bytes());
+        write(100, &3u16.to_le_bytes());
+        write(102, &1u16.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn geometry_accepts_large_tables_up_to_the_ntfs_file_limit() {
+        for records in [6, 2_000_001, 50_000_000, MAX_RECORDS] {
+            let geometry = Geometry::decode(&geometry_reply(records)).unwrap();
+            assert_eq!(geometry.count(), records);
+        }
+        for records in [5, MAX_RECORDS + 1] {
+            assert!(Geometry::decode(&geometry_reply(records)).is_err());
+        }
+    }
+
+    #[test]
+    fn windows_reports_available_memory() {
+        assert!(available_memory().is_some_and(|bytes| bytes != 0));
+    }
 
     #[test]
     fn damaged_records_are_reported_instead_of_stopping_enumeration() {

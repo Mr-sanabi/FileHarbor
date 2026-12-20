@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use record::{Name, Record, DATA_COMPRESSED, DATA_SPARSE};
-use volume::{case_equal, invariant_lowercase, path_reference, verify_scan_root, Volume};
+use volume::{
+    available_memory, case_equal, invariant_lowercase, path_reference, verify_scan_root, Volume,
+};
 
 type Result<T> = std::result::Result<T, String>;
 const INDEX_MASK: u64 = (1 << 48) - 1;
@@ -23,6 +25,11 @@ const REPARSE: u32 = 0x400;
 // Bit 0x40000 identifies extended attributes on disk.
 const BLOCKED: u32 = REPARSE | 0x1000 | 0x400000;
 const WOF: u32 = 0x80000017;
+// Synthetic whole-volume scans peak at 345-402 heap bytes per used record, including the
+// index, the tree and its names. The estimate leaves room for longer names and hard links.
+const BYTES_PER_RECORD: u64 = 512;
+// Scans of this size are allowed even when little memory is free.
+const MIN_RECORD_LIMIT: usize = 2_000_000;
 type Metrics = (u64, u64, Option<i64>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,18 +108,13 @@ fn scan_impl(
         Ok::<_, String>((volume, geometry))
     })?;
     let mut index = Index::default();
+    let limit = record_limit(available_memory());
     volume.records(
         &geometry,
         reader,
         cancelled,
         read_time,
-        |ordinal, record| {
-            match record {
-                Some(record) => index.insert(ordinal, record),
-                None => index.lose_record(ordinal),
-            }
-            Ok(())
-        },
+        |ordinal, record| index.accept(ordinal, record, limit),
     )?;
     index.resolve_extensions(cancelled)?;
     let (selected, expected_path) = index.resolve_root(&components, cancelled)?;
@@ -171,6 +173,14 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
         return Err("NTFS scan cancelled".into());
     }
     Ok(())
+}
+
+// Leave a quarter of the free memory to the window, searches and other programs.
+fn record_limit(available: Option<u64>) -> usize {
+    let affordable = available.unwrap_or(0) / 4 * 3 / BYTES_PER_RECORD;
+    usize::try_from(affordable)
+        .unwrap_or(usize::MAX)
+        .max(MIN_RECORD_LIMIT)
 }
 
 fn timestamp(ticks: u64) -> Option<i64> {
@@ -355,6 +365,21 @@ struct Index {
 }
 
 impl Index {
+    fn accept(&mut self, ordinal: u64, record: Option<Record>, limit: usize) -> Result<()> {
+        let Some(record) = record else {
+            self.lose_record(ordinal);
+            return Ok(());
+        };
+        // Fail with a message before an allocation failure can end the process.
+        if self.records.len() + self.extensions.len() >= limit {
+            return Err(format!(
+                "Not enough free memory to scan this volume. It has more than {limit} used MFT records. Close other programs and scan again."
+            ));
+        }
+        self.insert(ordinal, record);
+        Ok(())
+    }
+
     fn lose_record(&mut self, reference: u64) {
         // Reserved records never appear in the tree. A missing root still fails the scan.
         if reference & INDEX_MASK >= RESERVED {
@@ -1234,6 +1259,39 @@ mod tests {
     fn assert_incomplete(tree: &Tree, errors: usize) {
         assert_eq!(tree.errors, errors);
         assert!(tree.nodes[0].partial && tree.nodes[0].allocated_partial);
+    }
+
+    #[test]
+    fn record_limit_follows_free_memory_and_keeps_the_previous_capacity() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(record_limit(None), MIN_RECORD_LIMIT);
+        assert_eq!(record_limit(Some(GIB)), MIN_RECORD_LIMIT);
+        assert_eq!(record_limit(Some(8 * GIB)), 12 << 20);
+        for gib in [2, 8, 64] {
+            let limit = record_limit(Some(gib * GIB)) as u64;
+            assert!(limit * BYTES_PER_RECORD <= gib * GIB / 4 * 3);
+        }
+        assert!(record_limit(Some(u64::MAX)) > MIN_RECORD_LIMIT);
+    }
+
+    #[test]
+    fn exceeding_the_record_limit_fails_before_storing_more_records() {
+        let mut index = test_index();
+        index
+            .accept(RESERVED, Some(test_record(ROOT, "a")), 3)
+            .unwrap();
+        let extension = Record {
+            base: (1 << 48) | RESERVED,
+            ..test_record(ROOT, "b")
+        };
+        index.accept(RESERVED + 1, Some(extension), 3).unwrap();
+        let error = index
+            .accept(RESERVED + 2, Some(test_record(ROOT, "c")), 3)
+            .unwrap_err();
+        assert!(error.contains("Not enough free memory"));
+        assert_eq!((index.records.len(), index.extensions.len()), (2, 1));
+        index.accept(RESERVED + 3, None, 3).unwrap();
+        assert_eq!(index.lost, 1);
     }
 
     #[test]
