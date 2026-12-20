@@ -353,6 +353,25 @@ impl IndexedRecord {
         };
         self.flags |= Self::REPARSE;
     }
+
+    // A file with an attribute list keeps the sizes in only one of its records.
+    fn merge_sizes(&mut self, extension: &Record) {
+        let Some(logical) = extension.logical else {
+            return;
+        };
+        let sizes = Self::RESIDENT | Self::LOGICAL | Self::ALLOCATED;
+        if self.has(Self::LOGICAL) {
+            // The records disagree, so Windows has to supply the sizes.
+            self.flags &= !sizes;
+            return;
+        }
+        self.logical = logical;
+        self.allocated = extension.allocated.unwrap_or_default();
+        self.data_flags = extension.data_flags;
+        self.flags |= (u8::from(extension.resident) * Self::RESIDENT)
+            | Self::LOGICAL
+            | (u8::from(extension.allocated.is_some()) * Self::ALLOCATED);
+    }
 }
 
 #[derive(Default)]
@@ -442,6 +461,7 @@ impl Index {
             if let Some(tag) = record.reparse_tag {
                 base.merge_reparse(tag);
             }
+            base.merge_sizes(record);
             if in_tree {
                 let names = std::mem::take(&mut record.names);
                 self.lost +=
@@ -857,9 +877,6 @@ impl BuildState {
             }
         }
         let (logical, allocated, modified) = volume.metrics(reference, false)?;
-        if record.logical().is_some_and(|size| size != logical) {
-            return Err("File size changed after MFT was read".into());
-        }
         let metrics = (logical, allocated, record.modified().or(modified));
         if hardlink {
             self.metric_cache.insert(reference, metrics);
@@ -1270,6 +1287,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sizes_from_an_extension_replace_only_unknown_sizes() {
+        let extension = Record {
+            logical: Some(1_000),
+            allocated: Some(4_096),
+            ..Record::default()
+        };
+        let mut base = IndexedRecord::new(&Record {
+            attributes: Some(0x20),
+            has_list: true,
+            ..Record::default()
+        });
+        base.merge_sizes(&Record::default());
+        assert_eq!(parsed_metrics(&base), None);
+        base.merge_sizes(&extension);
+        assert_eq!(parsed_metrics(&base), Some((1_000, 4_096, None)));
+        base.merge_sizes(&extension);
+        assert_eq!(parsed_metrics(&base), None);
+    }
+
     const ROOT: u64 = (1 << 48) | ROOT_RECORD;
 
     fn test_index() -> Index {
@@ -1459,10 +1496,19 @@ mod tests {
         }
 
         let mut consistent = test_index();
-        consistent.insert(RESERVED, listed(vec![base, extension]));
+        consistent.insert(
+            RESERVED,
+            Record {
+                links: 2,
+                logical: None,
+                allocated: None,
+                ..listed(vec![base, extension])
+            },
+        );
         consistent.insert(RESERVED + 1, stale());
         let tree = build(consistent, ROOT);
         assert_eq!((tree.errors, tree.nodes[0].files), (0, 2));
+        assert_eq!(tree.nodes[0].allocated, Some(4096));
         assert!(!tree.nodes[0].partial && !tree.nodes[0].allocated_partial);
     }
 

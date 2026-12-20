@@ -82,7 +82,7 @@ pub(super) fn decode(data: &mut [u8], protected: bool, mft_header: bool) -> Resu
                 }
             }
             // Windows metadata supplies sizes that this record cannot describe by itself.
-            if record.has_list || data_unknown {
+            if data_unknown {
                 record.logical = None;
                 record.allocated = None;
                 record.resident = false;
@@ -138,7 +138,12 @@ pub(super) fn decode(data: &mut [u8], protected: bool, mft_header: bool) -> Resu
                         .collect(),
                 });
             }
-            0x80 if !named && record.base == 0 && !record.has_list => {
+            // Only the first part of a split DATA attribute describes the whole file.
+            0x80 if !named
+                && !((record.has_list || record.base != 0)
+                    && form == 1
+                    && u64_at(attribute, 16) != 0) =>
+            {
                 if let Err(why) = decode_data(&mut record, attribute, form, mft_header) {
                     if mft_header {
                         return Err(why);
@@ -447,6 +452,25 @@ mod tests {
             let mut data = data_record(flags, -1, [0; 4], &[0]);
             let record = decode(&mut data, false, false).unwrap();
             assert_eq!((record.logical, record.allocated), (Some(0), Some(0)));
+        }
+    }
+
+    #[test]
+    fn split_data_takes_its_sizes_from_the_first_part_only() {
+        let runs = [0x11, 1, 10, 0];
+        let mut first = data_record(0, 0, [8192, 8000, 8000, 0], &runs);
+        write(&mut first, 32, &((1u64 << 48) | 40).to_le_bytes());
+        let mut next = first.clone();
+        write(&mut next, 56 + 16, &1u64.to_le_bytes());
+        write(&mut next, 56 + 24, &1u64.to_le_bytes());
+        let mut detached = next.clone();
+        write(&mut detached, 32, &0u64.to_le_bytes());
+
+        let record = decode(&mut first, false, false).unwrap();
+        assert_eq!((record.logical, record.allocated), (Some(8000), Some(8192)));
+        for mut data in [next, detached] {
+            let record = decode(&mut data, false, false).unwrap();
+            assert_eq!((record.logical, record.allocated), (None, None));
         }
     }
 
