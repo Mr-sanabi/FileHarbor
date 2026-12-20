@@ -165,13 +165,14 @@ impl App {
         }
         let selected = self.selected();
         let node = selected.and_then(|index| self.node_id(index));
-        let can_reveal = node.is_some_and(|id| {
-            self.view
-                .borrow()
-                .tree
-                .as_ref()
-                .is_some_and(|tree| !tree.nodes[id].wof)
-        });
+        let can_reveal = self.job.borrow().is_none()
+            && node.is_some_and(|id| {
+                self.view
+                    .borrow()
+                    .tree
+                    .as_ref()
+                    .is_some_and(|tree| !tree.nodes[id].wof)
+            });
         AppendMenuW(
             menu,
             if can_reveal { 0 } else { MENU_DISABLED },

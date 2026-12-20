@@ -338,6 +338,57 @@ struct View {
 }
 
 impl View {
+    fn refresh(&mut self, tree: Tree, selected: usize, top: usize) -> (usize, usize) {
+        let Some(previous) = self
+            .tree
+            .take()
+            .filter(|previous| previous.serial == tree.serial)
+        else {
+            self.show(tree, self.root.clone());
+            return (0, 0);
+        };
+        let key = |tree: &Tree, node: usize| {
+            (
+                tree.nodes[node].reference,
+                scan::node_path(&self.root, &tree.nodes, node),
+            )
+        };
+        let anchor = |index| {
+            self.rows
+                .get(index)
+                .map(|row: &Row| key(&previous, row.node))
+        };
+        let selected = anchor(selected);
+        let top = anchor(top);
+        let mut expanded = HashMap::<_, Vec<_>>::new();
+        for row in self.rows.iter().filter(|row| row.expanded) {
+            let (reference, path) = key(&previous, row.node);
+            expanded.entry(reference).or_default().push(path);
+        }
+        drop(previous);
+        let mut restored = (0, 0);
+        let root = &self.root;
+        Self::rebuild_rows(&tree, &mut self.rows, self.sort, |node, index| {
+            let reference = tree.nodes[node].reference;
+            let matches_selected = selected.as_ref().is_some_and(|entry| entry.0 == reference);
+            let matches_top = top.as_ref().is_some_and(|entry| entry.0 == reference);
+            let candidates = expanded.get(&reference);
+            if !matches_selected && !matches_top && candidates.is_none() {
+                return false;
+            }
+            let path = scan::node_path(root, &tree.nodes, node);
+            if matches_selected && selected.as_ref().is_some_and(|entry| entry.1 == path) {
+                restored.0 = index;
+            }
+            if matches_top && top.as_ref().is_some_and(|entry| entry.1 == path) {
+                restored.1 = index;
+            }
+            candidates.is_some_and(|paths| paths.contains(&path))
+        });
+        self.tree = Some(Arc::new(tree));
+        restored
+    }
+
     fn show(&mut self, tree: Tree, root: PathBuf) {
         self.rows.clear();
         if !tree.nodes.is_empty() {
@@ -395,18 +446,32 @@ impl View {
             .filter(|row| row.expanded)
             .map(|row| row.node)
             .collect();
+        Self::rebuild_rows(tree, &mut self.rows, self.sort, |node, _| {
+            expanded.contains(&node)
+        });
+    }
+
+    fn rebuild_rows(
+        tree: &Tree,
+        rows: &mut Vec<Row>,
+        sort: Option<(i32, bool)>,
+        mut expanded: impl FnMut(usize, usize) -> bool,
+    ) {
+        rows.clear();
+        if tree.nodes.is_empty() {
+            return;
+        }
         let mut pending = vec![(0, 0)];
-        self.rows.clear();
         while let Some((node, depth)) = pending.pop() {
-            let is_expanded = expanded.contains(&node);
-            self.rows.push(Row {
+            let is_expanded = expanded(node, rows.len()) && !tree.nodes[node].children.is_empty();
+            rows.push(Row {
                 node,
                 depth,
                 expanded: is_expanded,
             });
             if is_expanded {
                 pending.extend(
-                    ordered_children(tree, node, self.sort)
+                    ordered_children(tree, node, sort)
                         .iter()
                         .rev()
                         .map(|&child| (child, depth + 1)),
@@ -492,6 +557,67 @@ fn ordered_children(tree: &Tree, parent: usize, sort: Option<(i32, bool)>) -> Co
     Cow::Owned(children)
 }
 
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    fn tree(with_extra: bool) -> Tree {
+        let node = |name: &str, parent, directory, reference| {
+            let mut node = scan::Node::new(
+                name.encode_utf16().collect(),
+                parent,
+                directory,
+                Some(1),
+                Some(1),
+            );
+            node.reference = reference;
+            node
+        };
+        let mut nodes = vec![node("root", None, true, 10)];
+        if with_extra {
+            nodes.push(node("a.txt", Some(0), false, 90));
+            nodes[0].children.push(1);
+        }
+        let branch = nodes.len();
+        nodes[0].children.push(branch);
+        nodes.push(node("branch", Some(0), true, 20));
+        nodes[branch].children.push(branch + 1);
+        nodes.push(node("report.txt", Some(branch), false, 30));
+        Tree {
+            nodes,
+            serial: 1,
+            errors: 0,
+            skipped: 0,
+        }
+    }
+
+    #[test]
+    fn refresh_restores_sorted_expansion_and_anchors_after_row_ids_change() {
+        let mut view = View::default();
+        view.show(tree(false), PathBuf::from(r"D:\fixture"));
+        view.sort(0);
+        assert!(view.expand(1));
+        assert_eq!(view.refresh(tree(true), 2, 1), (3, 2));
+        assert_eq!(view.sort, Some((0, false)));
+        assert!(view.rows[2].expanded);
+        assert_eq!(
+            view.tree.as_ref().unwrap().nodes[view.rows[3].node].reference,
+            30
+        );
+    }
+
+    #[test]
+    fn refresh_does_not_select_a_replacement_with_the_same_name() {
+        let mut view = View::default();
+        view.show(tree(false), PathBuf::from(r"D:\fixture"));
+        assert!(view.expand(1));
+        let mut replacement = tree(false);
+        replacement.nodes[2].reference = 40;
+        assert_eq!(view.refresh(replacement, 2, 1), (0, 1));
+        assert!(view.rows[1].expanded);
+    }
+}
+
 fn size_text(value: Option<u64>, partial: bool) -> String {
     let Some(value) = value else {
         return String::from("—");
@@ -520,6 +646,7 @@ struct ScanJob {
     result: mpsc::Receiver<ScanResult>,
     started: Instant,
     root: PathBuf,
+    previous_notice: Option<&'static str>,
     last_tick: Cell<Option<u64>>,
 }
 
@@ -609,6 +736,7 @@ struct App {
     scan_generation: Cell<usize>,
     shell_jobs: RefCell<HashMap<usize, ShellJobs>>,
     tree_selection: Cell<usize>,
+    tree_top: Cell<usize>,
     dark: Cell<bool>,
     background: Handle,
     surface: Handle,
@@ -1074,22 +1202,28 @@ impl App {
                 self.finish_benchmark(Err(&error.to_string()));
                 return;
             }
+            let refresh = {
+                let view = self.view.borrow();
+                view.tree.is_some() && view.root == root
+            };
             self.job.replace(Some(ScanJob {
                 cancel,
                 result,
                 started,
                 root,
+                previous_notice: self.refresh_notice.take().filter(|_| refresh),
                 last_tick: Cell::new(Some(0)),
             }));
             self.scan_generation
                 .set(self.scan_generation.get().wrapping_add(1));
-            self.refresh_notice.set(None);
             self.close_changed_window();
             let controls = self.controls.get();
-            self.view.replace(View::default());
-            self.results.replace(None);
-            self.update_columns();
-            self.update_rows();
+            if !refresh {
+                self.view.replace(View::default());
+                self.results.replace(None);
+                self.update_columns();
+                self.update_rows();
+            }
             self.status(&format!("{} · Scanning · 0.0 s", self.reader_label()));
             self.update_actions();
             SetFocus(controls.scan);
@@ -1166,6 +1300,9 @@ impl App {
         unsafe {
             KillTimer(self.window.get(), TIMER);
             let summary = format!("{} · scan {:.3} s", self.reader_label(), result.seconds);
+            if (cancelled || result.tree.is_err()) && self.refresh_notice.get().is_none() {
+                self.refresh_notice.set(job.previous_notice);
+            }
             if cancelled {
                 self.status(&format!("{summary} · Stopped"));
                 self.update_actions();
@@ -1180,9 +1317,31 @@ impl App {
                         .first()
                         .map_or((0, 0), |node| (node.files, node.folders));
                     let (errors, skipped) = (tree.errors, tree.skipped);
-                    self.view.borrow_mut().show(tree, job.root);
+                    let in_tree = self.results.borrow().is_none();
+                    let (selected, top) = if in_tree {
+                        (
+                            self.selected().unwrap_or(0),
+                            send(controls.list, LVM_FIRST + 39, 0, 0).max(0) as usize,
+                        )
+                    } else {
+                        (self.tree_selection.get(), self.tree_top.get())
+                    };
+                    self.results.replace(None);
+                    let (selected, top) = {
+                        let mut view = self.view.borrow_mut();
+                        if view.root == job.root && view.tree.is_some() {
+                            view.refresh(tree, selected, top)
+                        } else {
+                            view.show(tree, job.root);
+                            (0, 0)
+                        }
+                    };
+                    self.tree_selection.set(selected);
+                    self.tree_top.set(top);
+                    self.update_columns();
                     self.update_rows();
-                    self.select_row(0);
+                    self.select_row(selected);
+                    self.restore_top_row(top);
                     let status = format!("{summary} · {files} files · {folders} folders · {errors} errors · {skipped} skipped");
                     self.status(&status);
                     self.scan_status.replace(status);
@@ -1363,6 +1522,11 @@ impl App {
                 })
             }) {
                 self.tree_selection.set(index);
+                if self.results.borrow().is_none() {
+                    let list = self.controls.get().list;
+                    self.tree_top
+                        .set(send(list, LVM_FIRST + 39, 0, 0).max(0) as usize);
+                }
             }
         }
     }
@@ -1497,6 +1661,7 @@ impl App {
             self.update_columns();
             self.update_rows();
             self.select_row(self.tree_selection.get());
+            self.restore_top_row(self.tree_top.get());
             InvalidateRect(self.controls.get().list, ptr::null(), 1);
             self.update_actions();
             self.status(&self.scan_status.borrow());
@@ -1565,6 +1730,27 @@ impl App {
         }
     }
 
+    unsafe fn restore_top_row(&self, index: usize) {
+        let list = self.controls.get().list;
+        let top = send(list, LVM_FIRST + 39, 0, 0);
+        let mut row: Rect = std::mem::zeroed();
+        if send(
+            list,
+            LVM_FIRST + 14,
+            top as usize,
+            &mut row as *mut Rect as isize,
+        ) != 0
+        {
+            let delta = (index as isize - top).saturating_mul((row.bottom - row.top) as isize);
+            send(
+                list,
+                LVM_FIRST + 20,
+                0,
+                delta.clamp(i32::MIN as isize, i32::MAX as isize),
+            );
+        }
+    }
+
     unsafe fn toggle(&self, index: usize) -> bool {
         let changed = {
             let mut view = self.view.borrow_mut();
@@ -1629,6 +1815,9 @@ impl App {
 
     unsafe fn shell_action(&self, index: usize, context: Option<Point>, reveal: bool) {
         unsafe {
+            if self.job.borrow().is_some() {
+                return;
+            }
             let Some(id) = self.node_id(index) else {
                 return;
             };
@@ -2037,6 +2226,10 @@ unsafe extern "system" fn window_proc(
             match message {
                 WM_CREATE => return if app.create_controls() { 0 } else { -1 },
                 WM_SIZE => app.layout(),
+                0x007b if wparam as Handle == app.controls.get().list && lparam == -1 => {
+                    app.keyboard_menu();
+                    return 0;
+                }
                 0x02e0 if lparam != 0 => {
                     // WM_DPICHANGED
                     app.change_dpi((wparam & 0xffff) as i32, &*(lparam as *const Rect));
@@ -2087,7 +2280,7 @@ unsafe extern "system" fn window_proc(
                 WM_COMMAND => match wparam & 0xffff {
                     ID_PATH if wparam >> 16 == 0x300 => app.update_scan_button(),
                     ID_LOCATION => app.location_menu(),
-                    ID_SCAN => app.scan_button(),
+                    ID_SCAN if wparam >> 16 == 0 => app.scan_button(),
                     ID_THEME => {
                         app.dark.set(!app.dark.get());
                         app.apply_theme();
@@ -2199,6 +2392,7 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             scan_generation: Cell::new(0),
             shell_jobs: RefCell::new(HashMap::new()),
             tree_selection: Cell::new(0),
+            tree_top: Cell::new(0),
             dark: Cell::new(true),
             background: CreateSolidBrush(DARK_BACKGROUND),
             surface: CreateSolidBrush(DARK_SURFACE),
@@ -2257,8 +2451,18 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             if app.dispatch_changed_message(&mut message) {
                 continue;
             }
+            let controls = app.controls.get();
+            if message.window == controls.list
+                && matches!(message.message, WM_KEYDOWN | 0x0101 | 0x0104 | 0x0105)
+                && (message.wparam == 0x5d || message.wparam == 0x79 && GetKeyState(0x10) < 0)
+            {
+                if matches!(message.message, WM_KEYDOWN | 0x0104) && message.lparam & (1 << 30) == 0
+                {
+                    app.keyboard_menu();
+                }
+                continue;
+            }
             if message.message == WM_KEYDOWN {
-                let controls = app.controls.get();
                 match message.wparam {
                     0x74 => {
                         app.start();
@@ -2274,13 +2478,6 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
                     }
                     0x0d if message.window == controls.extension => {
                         app.find_extension();
-                        continue;
-                    }
-                    0x5d | 0x79
-                        if message.window == controls.list
-                            && (message.wparam == 0x5d || GetKeyState(0x10) < 0) =>
-                    {
-                        app.keyboard_menu();
                         continue;
                     }
                     0x0d if message.window == controls.list => {

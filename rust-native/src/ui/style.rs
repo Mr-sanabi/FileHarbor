@@ -367,8 +367,11 @@ pub(super) unsafe extern "system" fn button_proc(
     data: usize,
 ) -> isize {
     unsafe {
-        let hovered = &(*(data as *const App)).style.hovered;
+        let app = &*(data as *const App);
+        let hovered = &app.style.hovered;
         match message {
+            // The first click already dispatched the scan action.
+            0x0203 if window == app.controls.get().scan => return 0, // WM_LBUTTONDBLCLK
             0x0200 if hovered.get() != window => {
                 let mut tracking = MouseTracking {
                     size: size_of::<MouseTracking>() as u32,
