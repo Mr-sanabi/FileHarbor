@@ -16,6 +16,8 @@ use windows::{Content, ContentStamp, FileIdentity, Sha256};
 const HASH_CHUNK_SIZE: usize = 1024 * 1024;
 /// Bytes read at each end before a file is hashed in full.
 const SAMPLE_SIZE: usize = 4096;
+/// Files up to this size are read once and whole, which costs no more than two samples.
+const WHOLE_SIZE: usize = 64 * 1024;
 const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "heic", "tif", "tiff", "psd", "avif",
 ];
@@ -772,7 +774,7 @@ fn digest_candidate(
 }
 
 fn sample_covers(size: u64) -> bool {
-    size <= 2 * SAMPLE_SIZE as u64
+    size <= WHOLE_SIZE as u64
 }
 
 /// Hashes the first and last `SAMPLE_SIZE` bytes, or all bytes of a small file.
@@ -1154,7 +1156,13 @@ mod tests {
         let root = TempRoot::new();
         let mut tree = tree();
         let mut expected = Vec::new();
-        for size in [8191usize, 8192, 8193, 20_000, 2 * HASH_CHUNK_SIZE + 7] {
+        for size in [
+            2 * SAMPLE_SIZE + 1,
+            WHOLE_SIZE,
+            WHOLE_SIZE + 1,
+            100_000,
+            2 * HASH_CHUNK_SIZE + 7,
+        ] {
             let mut add_file = |name: &str, bytes: &[u8]| {
                 let id = add(
                     &mut tree,
@@ -1189,7 +1197,7 @@ mod tests {
 
     #[test]
     fn changes_and_replacements_during_the_search_are_never_published() {
-        for size in [3usize, 20_000] {
+        for size in [3usize, 100_000] {
             for stage in [Stage::Sampled, Stage::Hashed] {
                 let root = TempRoot::new();
                 let mut tree = tree();
@@ -1255,7 +1263,7 @@ mod tests {
     fn hard_links_are_read_once_and_need_another_physical_file_to_match() {
         let root = TempRoot::new();
         let mut tree = tree();
-        let size = 20_000;
+        let size = 100_000;
         let source = add(&mut tree, 0, "source", Some(size));
         let alias = add(&mut tree, 0, "alias", Some(size));
         let path = |tree: &Tree, id| node_path(&root.0, &tree.nodes, id);
@@ -1279,7 +1287,7 @@ mod tests {
         // Writing through one name during the search invalidates every path of that file.
         let changed_path = path(&tree, copy_alias);
         at_stage(Stage::Hashed, move || {
-            fs::write(changed_path, vec![2; 20_000]).unwrap()
+            fs::write(changed_path, vec![2; 100_000]).unwrap()
         });
         let found = find_duplicates(&tree, &root.0, 0, &cancel).unwrap();
         assert!(found.groups.is_empty());
@@ -1294,12 +1302,12 @@ mod tests {
     fn recheck_reuses_full_hashes_of_large_files_and_keeps_the_previous_result() {
         let root = TempRoot::new();
         let mut tree = tree();
-        let first = add(&mut tree, 0, "first", Some(20_000));
-        let second = add(&mut tree, 0, "second", Some(20_000));
+        let first = add(&mut tree, 0, "first", Some(100_000));
+        let second = add(&mut tree, 0, "second", Some(100_000));
         let changed = add(&mut tree, 0, "changed", Some(5));
         add(&mut tree, 0, "missing", Some(5));
         for id in [first, second, changed] {
-            fs::write(node_path(&root.0, &tree.nodes, id), vec![1; 20_000]).unwrap();
+            fs::write(node_path(&root.0, &tree.nodes, id), vec![1; 100_000]).unwrap();
         }
         let cancel = AtomicBool::new(false);
         let initial = find_duplicates(&tree, &root.0, 0, &cancel).unwrap();
@@ -1321,14 +1329,14 @@ mod tests {
             let root = TempRoot::new();
             let mut tree = tree();
             let ids =
-                ["first", "second", "replaced"].map(|name| add(&mut tree, 0, name, Some(20_000)));
+                ["first", "second", "replaced"].map(|name| add(&mut tree, 0, name, Some(100_000)));
             for id in ids {
-                fs::write(node_path(&root.0, &tree.nodes, id), vec![1; 20_000]).unwrap();
+                fs::write(node_path(&root.0, &tree.nodes, id), vec![1; 100_000]).unwrap();
             }
             let path = node_path(&root.0, &tree.nodes, ids[2]);
             at_stage(stage, move || {
                 fs::rename(&path, path.with_extension("old")).unwrap();
-                fs::write(&path, vec![1; 20_000]).unwrap();
+                fs::write(&path, vec![1; 100_000]).unwrap();
             });
             let found = find_duplicates(&tree, &root.0, 0, &AtomicBool::new(false)).unwrap();
             assert_eq!(found.groups[0].files, ids[..2], "{stage:?}");
@@ -1383,8 +1391,8 @@ mod tests {
             let root = TempRoot::new();
             let mut tree = tree();
             for name in ["first", "second"] {
-                let id = add(&mut tree, 0, name, Some(20_000));
-                fs::write(node_path(&root.0, &tree.nodes, id), vec![1; 20_000]).unwrap();
+                let id = add(&mut tree, 0, name, Some(100_000));
+                fs::write(node_path(&root.0, &tree.nodes, id), vec![1; 100_000]).unwrap();
             }
             let cancel = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&cancel);
