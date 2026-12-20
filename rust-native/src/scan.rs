@@ -106,7 +106,13 @@ fn scan_impl(
         reader,
         cancelled,
         read_time,
-        |ordinal, record| index.insert(ordinal, record),
+        |ordinal, record| {
+            match record {
+                Some(record) => index.insert(ordinal, record),
+                None => index.lose_record(ordinal),
+            }
+            Ok(())
+        },
     )?;
     index.resolve_extensions(cancelled)?;
     let (selected, expected_path) = index.resolve_root(&components, cancelled)?;
@@ -344,14 +350,23 @@ struct Index {
     extensions: HashMap<u64, Record>,
     children: HashMap<u64, Siblings>,
     name_hasher: RandomState,
+    // Records or names whose place in the tree is unknown.
+    lost: usize,
 }
 
 impl Index {
-    fn insert(&mut self, ordinal: u64, record: Record) -> Result<()> {
+    fn lose_record(&mut self, reference: u64) {
+        // Reserved records never appear in the tree. A missing root still fails the scan.
+        if reference & INDEX_MASK >= RESERVED {
+            self.lost += 1;
+        }
+    }
+
+    fn insert(&mut self, ordinal: u64, record: Record) {
         let reference = (u64::from(record.sequence) << 48) | ordinal;
         if record.base != 0 {
             self.extensions.insert(reference, record);
-            return Ok(());
+            return;
         }
         if ordinal == ROOT_RECORD && record.directory {
             self.root = reference;
@@ -361,41 +376,48 @@ impl Index {
             self.attribute_lists.insert(reference, targets);
         }
         if ordinal >= RESERVED {
-            register_names(
+            self.lost += register_names(
                 &mut self.children,
                 &self.name_hasher,
                 reference,
                 record.names,
-            )?;
+            );
         }
         self.records.insert(reference, indexed);
-        Ok(())
     }
 
     fn resolve_extensions(&mut self, cancelled: &AtomicBool) -> Result<()> {
         if self.root == 0 {
             return Err("MFT volume root is missing".into());
         }
+        // The volume stays live while it is read, so a record and its extensions can disagree.
+        // Skip the mismatch and report that a name may be missing from the tree.
         for (&reference, record) in &mut self.extensions {
             check_cancelled(cancelled)?;
-            let base = self
+            let in_tree = record.base & INDEX_MASK >= RESERVED;
+            let Some(base) = self
                 .records
                 .get_mut(&record.base)
                 .filter(|base| base.has(IndexedRecord::HAS_LIST))
-                .ok_or("MFT extension has no matching base record")?;
+            else {
+                self.lost += usize::from(in_tree);
+                continue;
+            };
             if self
                 .attribute_lists
                 .get(&record.base)
                 .is_some_and(|targets| !targets.contains(&reference))
             {
-                return Err("MFT extension is missing from the base attribute list".into());
+                self.lost += usize::from(in_tree);
+                continue;
             }
             if let Some(tag) = record.reparse_tag {
                 base.merge_reparse(tag);
             }
-            if record.base & INDEX_MASK >= RESERVED {
+            if in_tree {
                 let names = std::mem::take(&mut record.names);
-                register_names(&mut self.children, &self.name_hasher, record.base, names)?;
+                self.lost +=
+                    register_names(&mut self.children, &self.name_hasher, record.base, names);
             }
         }
         for (&reference, targets) in &self.attribute_lists {
@@ -407,7 +429,7 @@ impl Index {
                         .get(&target)
                         .is_some_and(|item| item.base == reference)
                 {
-                    return Err("MFT attribute list refers to a missing extension".into());
+                    self.lost += usize::from(reference & INDEX_MASK >= RESERVED);
                 }
             }
         }
@@ -557,19 +579,26 @@ impl Index {
                 state.add(&mut tree, entry.node, entry.error || entry.skipped);
             }
         }
+        if self.lost != 0 {
+            state.failed(&mut tree, 0);
+            tree.errors += self.lost - 1;
+        }
         Ok((tree, state))
     }
 }
 
+// Return how many names could not be placed in the tree.
 fn register_names(
     children: &mut HashMap<u64, Siblings>,
     hasher: &RandomState,
     reference: u64,
     names: Vec<Name>,
-) -> Result<()> {
+) -> usize {
+    let mut invalid = 0;
     for name in names.into_iter().filter(|name| name.namespace != 2) {
         if !valid_component(&name.text) {
-            return Err("MFT contains an invalid path component".into());
+            invalid += 1;
+            continue;
         }
         let hash = hasher.hash_one(name.text.as_slice());
         children
@@ -577,7 +606,7 @@ fn register_names(
             .or_default()
             .insert(hash, name.text, reference);
     }
-    Ok(())
+    invalid
 }
 
 fn traversable(record: &IndexedRecord) -> bool {
@@ -1038,7 +1067,10 @@ mod tests {
             },
         ];
         let expected = names[1].text.clone();
-        register_names(&mut children, &RandomState::new(), 123, names).unwrap();
+        assert_eq!(
+            register_names(&mut children, &RandomState::new(), 123, names),
+            0
+        );
         assert_eq!(children.len(), 1);
         assert!(!children.contains_key(&((3u64 << 48) | 32)));
         assert_eq!(children[&parent].entries.len(), 1);
@@ -1085,18 +1117,16 @@ mod tests {
                     text: text.encode_utf16().collect(),
                 })
                 .collect();
-            index
-                .insert(
-                    ordinal,
-                    Record {
-                        sequence: 1,
-                        links: 2,
-                        names,
-                        has_list,
-                        ..Record::default()
-                    },
-                )
-                .unwrap();
+            index.insert(
+                ordinal,
+                Record {
+                    sequence: 1,
+                    links: 2,
+                    names,
+                    has_list,
+                    ..Record::default()
+                },
+            );
             let record = &index.records[&((1 << 48) | ordinal)];
             assert_eq!(record.links, expected_links);
         }
@@ -1110,61 +1140,202 @@ mod tests {
         let extension = (2 << 48) | (RESERVED + 1);
         let folder: Vec<u16> = "selected".encode_utf16().collect();
         let mut index = Index::default();
-        index
-            .insert(
-                ROOT_RECORD,
-                Record {
-                    sequence: 1,
-                    directory: true,
-                    attributes: Some(0),
-                    ..Record::default()
-                },
-            )
-            .unwrap();
-        index
-            .insert(
-                RESERVED,
-                Record {
-                    sequence: 1,
-                    directory: true,
-                    attributes: Some(0),
-                    names: vec![Name {
-                        parent: root,
-                        namespace: 1,
-                        text: folder.clone(),
-                    }],
-                    has_list: true,
-                    extensions: Some(vec![extension]),
-                    ..Record::default()
-                },
-            )
-            .unwrap();
+        index.insert(
+            ROOT_RECORD,
+            Record {
+                sequence: 1,
+                directory: true,
+                attributes: Some(0),
+                ..Record::default()
+            },
+        );
+        index.insert(
+            RESERVED,
+            Record {
+                sequence: 1,
+                directory: true,
+                attributes: Some(0),
+                names: vec![Name {
+                    parent: root,
+                    namespace: 1,
+                    text: folder.clone(),
+                }],
+                has_list: true,
+                extensions: Some(vec![extension]),
+                ..Record::default()
+            },
+        );
         assert_eq!(
             index
                 .resolve_root(&["SELECTED".encode_utf16().collect()], &cancelled)
                 .unwrap(),
             (reference, PathBuf::from(r"\selected"))
         );
-        assert_eq!(
-            index.resolve_extensions(&cancelled).unwrap_err(),
-            "MFT attribute list refers to a missing extension"
+        index.insert(
+            RESERVED + 1,
+            Record {
+                sequence: 2,
+                base: reference,
+                reparse_tag: Some(0xa0000003),
+                ..Record::default()
+            },
         );
-        index
-            .insert(
-                RESERVED + 1,
-                Record {
-                    sequence: 2,
-                    base: reference,
-                    reparse_tag: Some(0xa0000003),
-                    ..Record::default()
-                },
-            )
-            .unwrap();
         index.resolve_extensions(&cancelled).unwrap();
         assert_eq!(
             index.resolve_root(&[folder], &cancelled).unwrap_err(),
             "Selected path includes an unverified directory or reparse point"
         );
+    }
+
+    const ROOT: u64 = (1 << 48) | ROOT_RECORD;
+
+    fn test_index() -> Index {
+        let mut index = Index::default();
+        index.insert(
+            ROOT_RECORD,
+            Record {
+                sequence: 1,
+                directory: true,
+                attributes: Some(0),
+                ..Record::default()
+            },
+        );
+        index
+    }
+
+    fn test_record(parent: u64, name: &str) -> Record {
+        Record {
+            sequence: 1,
+            links: 1,
+            attributes: Some(0),
+            logical: Some(100),
+            allocated: Some(4096),
+            names: vec![Name {
+                parent,
+                namespace: 1,
+                text: name.encode_utf16().collect(),
+            }],
+            ..Record::default()
+        }
+    }
+
+    fn build(mut index: Index, selected: u64) -> Tree {
+        let cancel = AtomicBool::new(false);
+        index.resolve_extensions(&cancel).unwrap();
+        let path = Path::new("X:\\");
+        let (mut tree, mut state) = index
+            .tree(path, vec![88], selected, 0, &Volume::unavailable(), &cancel)
+            .unwrap();
+        state.deduplicate(path, &mut tree, &cancel).unwrap();
+        state.aggregate(&mut tree, &cancel).unwrap();
+        tree
+    }
+
+    fn assert_incomplete(tree: &Tree, errors: usize) {
+        assert_eq!(tree.errors, errors);
+        assert!(tree.nodes[0].partial && tree.nodes[0].allocated_partial);
+    }
+
+    #[test]
+    fn lost_records_mark_the_selected_root_incomplete_and_keep_other_files() {
+        let folder = (1 << 48) | RESERVED;
+        let index = |lost: &[u64]| {
+            let mut index = test_index();
+            index.insert(
+                RESERVED,
+                Record {
+                    directory: true,
+                    ..test_record(ROOT, "folder")
+                },
+            );
+            index.insert(RESERVED + 1, test_record(folder, "file"));
+            for &ordinal in lost {
+                index.lose_record(ordinal);
+            }
+            index
+        };
+        for selected in [ROOT, folder] {
+            // A damaged reserved record cannot hide an item in the tree.
+            let complete = build(index(&[8]), selected);
+            assert_eq!(complete.errors, 0);
+            assert!(!complete.nodes[0].partial && !complete.nodes[0].allocated_partial);
+
+            let tree = build(index(&[40, 41]), selected);
+            assert_incomplete(&tree, 2);
+            assert_eq!(tree.nodes[0].logical, Some(100));
+            assert_eq!(tree.nodes[0].allocated, Some(4096));
+            assert_eq!(tree.nodes[0].files, 1);
+            let file = tree.nodes.last().unwrap();
+            assert!(!file.partial && !file.allocated_partial);
+        }
+    }
+
+    #[test]
+    fn unknown_data_stays_in_the_tree_as_a_partial_file_when_windows_cannot_read_it() {
+        let mut index = test_index();
+        index.insert(RESERVED, test_record(ROOT, "good"));
+        index.insert(
+            RESERVED + 1,
+            Record {
+                logical: None,
+                allocated: None,
+                ..test_record(ROOT, "unknown")
+            },
+        );
+        let tree = build(index, ROOT);
+        assert_incomplete(&tree, 1);
+        assert_eq!(tree.nodes[0].files, 2);
+        assert_eq!(tree.nodes[0].logical, Some(100));
+        assert!(!tree.nodes[1].partial);
+        assert!(tree.nodes[2].partial && tree.nodes[2].allocated_partial);
+        assert_eq!(tree.nodes[2].logical, None);
+    }
+
+    #[test]
+    fn inconsistent_extensions_and_names_leave_an_incomplete_tree() {
+        let base = (1 << 48) | RESERVED;
+        let extension = (1 << 48) | (RESERVED + 1);
+        let listed = |targets| Record {
+            has_list: true,
+            extensions: Some(targets),
+            ..test_record(ROOT, "file")
+        };
+        let stale = || Record {
+            base,
+            ..test_record(ROOT, "stale")
+        };
+
+        let mut missing_extension = test_index();
+        missing_extension.insert(RESERVED, listed(vec![base, extension]));
+        let mut missing_base = test_index();
+        missing_base.insert(RESERVED + 1, stale());
+        let mut base_without_list = test_index();
+        base_without_list.insert(RESERVED, test_record(ROOT, "file"));
+        base_without_list.insert(RESERVED + 1, stale());
+        let mut unlisted_extension = test_index();
+        unlisted_extension.insert(RESERVED, listed(vec![base]));
+        unlisted_extension.insert(RESERVED + 1, stale());
+        let mut invalid_name = test_index();
+        invalid_name.insert(RESERVED, test_record(ROOT, "file:stream"));
+
+        for (index, files) in [
+            (missing_extension, 1),
+            (missing_base, 0),
+            (base_without_list, 1),
+            (unlisted_extension, 1),
+            (invalid_name, 0),
+        ] {
+            let tree = build(index, ROOT);
+            assert_incomplete(&tree, 1);
+            assert_eq!(tree.nodes[0].files, files);
+        }
+
+        let mut consistent = test_index();
+        consistent.insert(RESERVED, listed(vec![base, extension]));
+        consistent.insert(RESERVED + 1, stale());
+        let tree = build(consistent, ROOT);
+        assert_eq!((tree.errors, tree.nodes[0].files), (0, 2));
+        assert!(!tree.nodes[0].partial && !tree.nodes[0].allocated_partial);
     }
 
     fn test_tree() -> (Tree, BuildState) {

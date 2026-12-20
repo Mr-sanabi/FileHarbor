@@ -14,6 +14,7 @@ pub(super) fn u64_at(data: &[u8], offset: usize) -> u64 {
 
 pub(super) const DATA_COMPRESSED: u16 = 1;
 pub(super) const DATA_SPARSE: u16 = 0x8000;
+const DATA_ENCRYPTED: u16 = 0x4000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Name {
@@ -70,6 +71,7 @@ pub(super) fn decode(data: &mut [u8], protected: bool, mft_header: bool) -> Resu
     if record.sequence == 0 || (record.base != 0 && (record.base >> 48 == 0 || mft_header)) {
         return Err("Invalid FILE record sequence or extension reference".into());
     }
+    let mut data_unknown = false;
     let mut offset = first;
     while offset + 4 <= used {
         let kind = u32_at(data, offset);
@@ -79,7 +81,8 @@ pub(super) fn decode(data: &mut [u8], protected: bool, mft_header: bool) -> Resu
                     *attributes |= 0x400;
                 }
             }
-            if record.has_list {
+            // Windows metadata supplies sizes that this record cannot describe by itself.
+            if record.has_list || data_unknown {
                 record.logical = None;
                 record.allocated = None;
                 record.resident = false;
@@ -136,7 +139,12 @@ pub(super) fn decode(data: &mut [u8], protected: bool, mft_header: bool) -> Resu
                 });
             }
             0x80 if !named && record.base == 0 && !record.has_list => {
-                decode_data(&mut record, attribute, form, mft_header)?;
+                if let Err(why) = decode_data(&mut record, attribute, form, mft_header) {
+                    if mft_header {
+                        return Err(why);
+                    }
+                    data_unknown = true;
+                }
             }
             0xc0 => {
                 let tag = if form == 0 {
@@ -226,14 +234,16 @@ fn attribute_references(mut value: &[u8]) -> Result<Vec<u64>> {
 
 fn decode_data(record: &mut Record, data: &[u8], form: u8, mft_header: bool) -> Result<()> {
     let flags = u16_at(data, 12);
-    if record.logical.is_some() || flags & !(DATA_COMPRESSED | DATA_SPARSE) != 0 {
+    if record.logical.is_some() || flags & !(DATA_COMPRESSED | DATA_SPARSE | DATA_ENCRYPTED) != 0 {
         return Err("Unsupported or duplicate unnamed DATA attribute".into());
     }
+    if mft_header && flags != 0 {
+        return Err("Unexpected MFT DATA flags".into());
+    }
+    // Encryption keeps the ordinary mapping header and does not change size accounting.
+    let flags = flags & !DATA_ENCRYPTED;
     record.data_flags = flags;
     if form == 0 {
-        if mft_header && flags != 0 {
-            return Err("Unexpected resident MFT DATA flags".into());
-        }
         record.logical = Some(resident(data, 0)?.len() as u64);
         record.resident = true;
         return Ok(());
@@ -253,11 +263,11 @@ fn decode_data(record: &mut Record, data: &[u8], form: u8, mft_header: bool) -> 
         return Err("Invalid or extended unnamed DATA mapping".into());
     }
     if highest == -1 {
-        if mft_header || flags != 0 || allocated != 0 || logical != 0 || data[mapping] != 0 {
+        if mft_header || allocated != 0 || logical != 0 || data[mapping] != 0 {
             return Err("Invalid empty unnamed DATA mapping".into());
         }
     } else if flags != 0 {
-        if mft_header || mapping < 72 {
+        if mapping < 72 {
             return Err("Unsupported sparse or compressed DATA mapping".into());
         }
         allocated = u64_at(data, 64);
@@ -388,6 +398,67 @@ mod tests {
             }]
         );
         assert_eq!(record.reparse_tag, Some(0xa0000003));
+    }
+
+    fn data_record(flags: u16, highest: i64, sizes: [u64; 4], runs: &[u8]) -> Vec<u8> {
+        let mut data = vec![0; 1024];
+        let attribute = 56;
+        let end = attribute + 80;
+        write(&mut data, 0, b"FILE");
+        write(&mut data, 16, &1u16.to_le_bytes());
+        write(&mut data, 18, &1u16.to_le_bytes());
+        write(&mut data, 20, &(attribute as u16).to_le_bytes());
+        write(&mut data, 22, &1u16.to_le_bytes());
+        write(&mut data, 24, &(end as u32 + 8).to_le_bytes());
+        write(&mut data, 28, &1024u32.to_le_bytes());
+        write(&mut data, attribute, &0x80u32.to_le_bytes());
+        write(&mut data, attribute + 4, &80u32.to_le_bytes());
+        data[attribute + 8] = 1;
+        write(&mut data, attribute + 12, &flags.to_le_bytes());
+        write(&mut data, attribute + 24, &highest.to_le_bytes());
+        write(&mut data, attribute + 32, &72u16.to_le_bytes());
+        for (index, size) in sizes.iter().enumerate() {
+            write(&mut data, attribute + 40 + 8 * index, &size.to_le_bytes());
+        }
+        write(&mut data, attribute + 72, runs);
+        write(&mut data, end, &u32::MAX.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn encrypted_data_keeps_its_sizes_without_unsupported_flags() {
+        let runs = [0x11, 1, 10, 0];
+        // The fourth value is only an allocation total for sparse or compressed data.
+        let mut encrypted = data_record(DATA_ENCRYPTED, 0, [4096, 100, 100, 7], &runs);
+        let record = decode(&mut encrypted, false, false).unwrap();
+        assert_eq!((record.logical, record.allocated), (Some(100), Some(4096)));
+        assert_eq!(record.data_flags, 0);
+
+        let flags = DATA_ENCRYPTED | DATA_SPARSE;
+        let mut sparse = data_record(flags, 0, [8192, 8000, 100, 4096], &runs);
+        let record = decode(&mut sparse, false, false).unwrap();
+        assert_eq!((record.logical, record.allocated), (Some(8000), Some(4096)));
+        assert_eq!(record.data_flags, DATA_SPARSE);
+    }
+
+    #[test]
+    fn empty_nonresident_sparse_and_compressed_data_is_valid() {
+        for flags in [0, DATA_SPARSE, DATA_COMPRESSED] {
+            let mut data = data_record(flags, -1, [0; 4], &[0]);
+            let record = decode(&mut data, false, false).unwrap();
+            assert_eq!((record.logical, record.allocated), (Some(0), Some(0)));
+        }
+    }
+
+    #[test]
+    fn unsupported_data_leaves_sizes_unknown_but_still_rejects_the_mft_header() {
+        for (flags, initialized) in [(0x2000, 100), (0, 101)] {
+            let mut data = data_record(flags, 0, [4096, 100, initialized, 0], &[0x11, 1, 10, 0]);
+            let record = decode(&mut data, false, false).unwrap();
+            assert_eq!((record.logical, record.allocated), (None, None));
+            assert_eq!((record.sequence, record.data_flags), (1, 0));
+            assert!(decode(&mut data, false, true).is_err());
+        }
     }
 
     #[test]

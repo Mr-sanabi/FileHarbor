@@ -410,13 +410,14 @@ impl Volume {
         Ok(output)
     }
 
+    /// Enumerate used records. `None` reports a record that could not be decoded.
     pub fn records(
         &self,
         g: &Geometry,
         reader: Reader,
         cancelled: &AtomicBool,
         mut read_time: Option<&mut Duration>,
-        mut add: impl FnMut(u64, Record) -> Result<()>,
+        mut add: impl FnMut(u64, Option<Record>) -> Result<()>,
     ) -> Result<()> {
         let mut ioctl_buffer = vec![0; g.record + 15];
         match reader {
@@ -428,12 +429,7 @@ impl Volume {
                         self.file_record(g, number, &mut ioctl_buffer)
                     })?;
                     let ordinal = reference & INDEX_MASK;
-                    let record = decode(data, false, false)
-                        .map_err(|why| format!("MFT record {ordinal}: {why}"))?;
-                    if reference >> 48 != 0 && reference >> 48 != u64::from(record.sequence) {
-                        return Err("MFT record sequence changed during IOCTL enumeration".into());
-                    }
-                    add(ordinal, record)?;
+                    add(ordinal, ioctl_record(reference, data))?;
                     if ordinal == 0 {
                         break;
                     }
@@ -473,16 +469,8 @@ impl Volume {
                             if ordinal == 0 && data != raw_header {
                                 return Err("MFT base changed before the raw scan".into());
                             }
-                            if &data[..4] == b"FILE" {
-                                if u16_at(data, 22) & 1 != 0 {
-                                    let record = decode(data, true, false)
-                                        .map_err(|why| format!("MFT record {ordinal}: {why}"))?;
-                                    add(ordinal, record)?;
-                                }
-                            } else if data.iter().any(|&byte| byte != 0) {
-                                return Err(format!(
-                                    "Non-FILE record {ordinal} in the initialized MFT"
-                                ));
+                            if raw_in_use(data) {
+                                add(ordinal, decode(data, true, false).ok())?;
                             }
                             ordinal += 1;
                         }
@@ -540,6 +528,21 @@ impl Volume {
             .ok()
             .and_then(super::timestamp);
         Ok((standard.logical as u64, allocation as u64, modified))
+    }
+}
+
+fn ioctl_record(reference: u64, data: &mut [u8]) -> Option<Record> {
+    decode(data, false, false)
+        .ok()
+        .filter(|record| reference >> 48 == 0 || reference >> 48 == u64::from(record.sequence))
+}
+
+// A nonzero segment without a FILE signature is damaged, so its use is unknown.
+fn raw_in_use(data: &[u8]) -> bool {
+    if &data[..4] == b"FILE" {
+        u16_at(data, 22) & 1 != 0
+    } else {
+        data.iter().any(|&byte| byte != 0)
     }
 }
 
@@ -615,4 +618,39 @@ fn validate_extents(g: &Geometry, runs: &[(u64, u64)]) -> Result<()> {
         return Err("MFT extents do not cover the initialized stream".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+impl Volume {
+    /// A volume without a usable handle, so every metadata query fails.
+    pub fn unavailable() -> Self {
+        Self(File(null_mut()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damaged_records_are_reported_instead_of_stopping_enumeration() {
+        let mut data = vec![0; 1024];
+        assert!(!raw_in_use(&data));
+        data[..4].copy_from_slice(b"BAAD");
+        assert!(raw_in_use(&data));
+        assert_eq!(ioctl_record(1 << 48, &mut data), None);
+
+        data[..4].copy_from_slice(b"FILE");
+        assert!(!raw_in_use(&data));
+        data[16..18].copy_from_slice(&2u16.to_le_bytes());
+        data[20..22].copy_from_slice(&56u16.to_le_bytes());
+        data[22] = 1;
+        data[24..28].copy_from_slice(&64u32.to_le_bytes());
+        data[28..32].copy_from_slice(&1024u32.to_le_bytes());
+        data[56..60].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(raw_in_use(&data));
+        assert!(ioctl_record(2 << 48, &mut data).is_some());
+        assert!(ioctl_record(0, &mut data).is_some());
+        assert_eq!(ioctl_record(3 << 48, &mut data), None);
+    }
 }
