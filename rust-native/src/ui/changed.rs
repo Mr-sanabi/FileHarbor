@@ -1,10 +1,11 @@
 use super::{
-    c_void, scan, send, wide, App, CreateParams, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    DisplayInfo, EnableWindow, GetClientRect, GetWindowLongPtrW, Handle, IsDialogMessageW,
-    ListColumn, ListItem, LoadCursorW, Message, MessageBoxW, MoveWindow, Notification, Rect,
-    RegisterClassW, SetFocus, SetWindowLongPtrW, ShowWindow, TranslateMessage, WindowClass,
-    GWLP_USERDATA, LVM_FIRST, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_NCCREATE,
-    WM_NOTIFY, WM_SETFONT, WM_SIZE, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+    apply_system_theme, c_void, header_proc, scan, send, style, wide, App, CreateParams,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, DisplayInfo, DrawItem, EnableWindow,
+    FillRect, GetClientRect, GetWindowLongPtrW, Handle, IsDialogMessageW, ListColumn, ListItem,
+    LoadCursorW, Message, MessageBoxW, MoveWindow, Notification, Rect, RedrawWindow,
+    RegisterClassW, SetFocus, SetWindowLongPtrW, SetWindowSubclass, ShowWindow, TranslateMessage,
+    WindowClass, GWLP_USERDATA, LVM_FIRST, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
+    WM_NCCREATE, WM_NOTIFY, WM_SETFONT, WM_SIZE, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
 };
 use std::path::PathBuf;
 use std::ptr;
@@ -61,6 +62,20 @@ impl App {
         }
     }
 
+    pub(super) unsafe fn theme_changed_window(&self) {
+        let window = self.changed_window.get();
+        if window != 0 {
+            unsafe {
+                let list = GetDlgItem(window, FILES);
+                let header = send(list, LVM_FIRST + 31, 0, 0);
+                apply_system_theme(window, list, header, i32::from(self.dark.get()));
+                self.color_list(list);
+                // RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN
+                RedrawWindow(window, ptr::null(), 0, 0x0085);
+            }
+        }
+    }
+
     pub(super) fn changed_count(&self) -> usize {
         self.results
             .borrow()
@@ -97,8 +112,8 @@ impl App {
                     0x00c8_0000, // WS_CAPTION | WS_SYSMENU
                     bounds.left + 40,
                     bounds.top + 55,
-                    640,
-                    310,
+                    self.px(640),
+                    self.px(310),
                     owner,
                     0,
                     self.instance,
@@ -130,6 +145,12 @@ impl App {
             }
             if message.message == WM_KEYDOWN && message.wparam == 0x1b {
                 self.close_changed_window();
+            } else if message.message == WM_KEYDOWN
+                && message.wparam == 0x0d
+                && message.window != GetDlgItem(window, FILES)
+            {
+                // Dialog navigation does not press an owner-drawn button on Enter.
+                send(message.window, 0x00f5, 0, 0); // BM_CLICK
             } else if IsDialogMessageW(window, message) == 0 {
                 TranslateMessage(message);
                 DispatchMessageW(message);
@@ -141,9 +162,9 @@ impl App {
 
 unsafe fn create_controls(window: Handle, app: &App) -> bool {
     unsafe {
-        let control = |kind, label, style, ex, id: i32| {
+        let control = |kind, label, style, id: i32| {
             let handle = CreateWindowExW(
-                ex,
+                0,
                 wide(kind).as_ptr(),
                 wide(label).as_ptr(),
                 style | WS_VISIBLE | WS_CHILD | WS_TABSTOP,
@@ -158,19 +179,20 @@ unsafe fn create_controls(window: Handle, app: &App) -> bool {
             );
             handle
         };
-        let list = control(
-            "SysListView32",
-            "Changed files",
-            0x100d,
-            WS_EX_CLIENTEDGE,
-            FILES,
-        );
-        let reveal = control("Button", "Show in Explorer", 0, 0, REVEAL);
-        let recheck = control("Button", "Recheck changed files", 0, 0, RECHECK);
-        let close = control("Button", "Close", 0, 0, CLOSE);
+        let list = control("SysListView32", "Changed files", 0x100d, FILES);
+        // BS_OWNERDRAW
+        let reveal = control("Button", "Show in Explorer", 0x000b, REVEAL);
+        let recheck = control("Button", "Recheck changed files", 0x000b, RECHECK);
+        let close = control("Button", "Close", 0x000b, CLOSE);
         if [list, reveal, recheck, close].contains(&0) {
             return false;
         }
+        let data = app as *const App as usize;
+        for button in [reveal, recheck, close] {
+            SetWindowSubclass(button, style::button_proc, 1, data);
+        }
+        let header = send(list, LVM_FIRST + 31, 0, 0);
+        SetWindowSubclass(header, header_proc, 1, data);
         app.update_changed_fonts();
         let path = wide("Path");
         let column = ListColumn {
@@ -207,25 +229,29 @@ unsafe fn create_controls(window: Handle, app: &App) -> bool {
             indent: 0,
         };
         send(list, LVM_FIRST + 43, 0, &first as *const ListItem as isize);
-        arrange(window);
+        arrange(window, app);
+        app.theme_changed_window();
         true
     }
 }
 
-unsafe fn arrange(window: Handle) {
+unsafe fn arrange(window: Handle, app: &App) {
     unsafe {
         let mut size: Rect = std::mem::zeroed();
         GetClientRect(window, &mut size);
-        let y = (size.bottom - 38).max(10);
+        let px = |dip| app.px(dip);
+        let y = (size.bottom - px(38)).max(px(10));
         let list = GetDlgItem(window, FILES);
-        MoveWindow(list, 10, 10, (size.right - 20).max(0), (y - 18).max(0), 1);
-        send(list, LVM_FIRST + 30, 0, (size.right - 42).max(0) as isize);
+        let width = (size.right - px(20)).max(0);
+        MoveWindow(list, px(10), px(10), width, (y - px(18)).max(0), 1);
+        let column = (size.right - px(42)).max(0);
+        send(list, LVM_FIRST + 30, 0, column as isize);
         for (id, x, width) in [
-            (REVEAL, 10, 126),
-            (RECHECK, 144, 156),
-            (CLOSE, (size.right - 86).max(308), 76),
+            (REVEAL, px(10), px(126)),
+            (RECHECK, px(144), px(166)),
+            (CLOSE, (size.right - px(86)).max(px(318)), px(76)),
         ] {
-            MoveWindow(GetDlgItem(window, id), x, y, width, 28, 1);
+            MoveWindow(GetDlgItem(window, id), x, y, width, px(28), 1);
         }
     }
 }
@@ -269,7 +295,18 @@ unsafe extern "system" fn window_proc(
         if let Some(app) = app.as_ref() {
             match message {
                 WM_CREATE => return if create_controls(window, app) { 0 } else { -1 },
-                WM_SIZE => arrange(window),
+                WM_SIZE => arrange(window, app),
+                0x0014 if app.dark.get() => {
+                    // WM_ERASEBKGND
+                    let mut area: Rect = std::mem::zeroed();
+                    GetClientRect(window, &mut area);
+                    return FillRect(wparam as Handle, &area, app.background) as isize;
+                }
+                0x002b if lparam != 0 => {
+                    // WM_DRAWITEM
+                    app.draw_button(&mut *(lparam as *mut DrawItem));
+                    return 1;
+                }
                 WM_DESTROY => app.changed_window.set(0),
                 WM_COMMAND => match (wparam & 0xffff) as i32 {
                     REVEAL => reveal(window, app),

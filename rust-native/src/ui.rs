@@ -297,6 +297,7 @@ unsafe extern "system" {
     fn PostQuitMessage(exit_code: i32);
     fn PostMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> i32;
     fn GetMessageW(message: *mut Message, window: Handle, min: u32, max: u32) -> i32;
+    fn GetParent(window: Handle) -> Handle;
     fn PeekMessageW(message: *mut Message, window: Handle, min: u32, max: u32, remove: u32) -> i32;
     fn IsDialogMessageW(window: Handle, message: *mut Message) -> i32;
     fn TranslateMessage(message: *const Message) -> i32;
@@ -1135,15 +1136,8 @@ impl App {
             let window = self.window.get();
             let header = send(controls.list, LVM_FIRST + 31, 0, 0);
             apply_system_theme(window, controls.list, header, dark);
-            let surface = if dark != 0 {
-                DARK_SURFACE
-            } else {
-                GetSysColor(5)
-            };
-            let text = if dark != 0 { DARK_TEXT } else { LIGHT_TEXT };
-            send(controls.list, LVM_FIRST + 1, 0, surface as isize);
-            send(controls.list, LVM_FIRST + 36, 0, text as isize);
-            send(controls.list, LVM_FIRST + 38, 0, surface as isize);
+            self.color_list(controls.list);
+            self.theme_changed_window();
             SetWindowTextW(
                 controls.theme,
                 wide(if dark != 0 {
@@ -1176,6 +1170,19 @@ impl App {
                     InvalidateRect(control, ptr::null(), 1);
                 }
             }
+        }
+    }
+
+    unsafe fn color_list(&self, list: Handle) {
+        unsafe {
+            let (surface, text) = if self.dark.get() {
+                (DARK_SURFACE, DARK_TEXT)
+            } else {
+                (GetSysColor(5), LIGHT_TEXT)
+            };
+            send(list, LVM_FIRST + 1, 0, surface as isize);
+            send(list, LVM_FIRST + 36, 0, text as isize);
+            send(list, LVM_FIRST + 38, 0, surface as isize);
         }
     }
 
@@ -2357,7 +2364,7 @@ unsafe fn paint_header(app: &App, header: Handle, dc: Handle) {
             },
         );
         let font = SelectObject(dc, app.medium_font());
-        let list = app.controls.get().list;
+        let list = GetParent(header);
         for index in 0..6 {
             let mut rect: Rect = std::mem::zeroed();
             if send(header, 0x1207, index, &mut rect as *mut Rect as isize) == 0
