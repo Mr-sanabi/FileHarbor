@@ -368,6 +368,7 @@ struct RefreshLayout {
 struct SuspendedView {
     layout: RefreshLayout,
     rows: Vec<Row>,
+    sort: Option<(i32, bool)>,
     results: Option<Results>,
     selected: usize,
     top: usize,
@@ -487,6 +488,34 @@ impl View {
             _ => column != 0,
         };
         self.sort = Some((column, descending));
+        self.rebuild();
+    }
+
+    /// Restores the rows hidden during a refresh. The sort order may have changed since then,
+    /// so this returns the new positions of the given rows.
+    fn restore(
+        &mut self,
+        tree: Arc<Tree>,
+        rows: Vec<Row>,
+        sort: Option<(i32, bool)>,
+        anchors: [usize; 2],
+    ) -> [usize; 2] {
+        self.tree = Some(tree);
+        self.rows = rows;
+        if self.sort == sort {
+            return anchors;
+        }
+        let nodes = anchors.map(|index| self.rows.get(index).map(|row| row.node));
+        self.rebuild();
+        nodes.map(|node| {
+            self.rows
+                .iter()
+                .position(|row| Some(row.node) == node)
+                .unwrap_or(0)
+        })
+    }
+
+    fn rebuild(&mut self) {
         let Some(tree) = self.tree.as_ref() else {
             return;
         };
@@ -657,6 +686,28 @@ mod refresh_tests {
             view.tree.as_ref().unwrap().nodes[view.rows[3].node].reference,
             30
         );
+    }
+
+    #[test]
+    fn stopped_refresh_applies_a_sort_order_chosen_meanwhile() {
+        let mut view = View::default();
+        view.show(tree(true), PathBuf::from(r"D:\fixture"));
+        view.sort(0);
+        assert!(view.expand(2));
+        let nodes = |view: &View| view.rows.iter().map(|row| row.node).collect::<Vec<_>>();
+        assert_eq!(nodes(&view), [0, 1, 2, 3]);
+        for (clicks, expected, anchors) in [(0, [0, 1, 2, 3], [3, 1]), (1, [0, 2, 3, 1], [2, 3])] {
+            let (tree, rows, sort) = (
+                view.tree.take().unwrap(),
+                std::mem::take(&mut view.rows),
+                view.sort,
+            );
+            for _ in 0..clicks {
+                view.sort(0);
+            }
+            assert_eq!(view.restore(tree, rows, sort, [3, 1]), anchors);
+            assert_eq!(nodes(&view), expected);
+        }
     }
 
     #[test]
@@ -1344,6 +1395,7 @@ impl App {
                 SuspendedView {
                     layout,
                     rows: std::mem::take(&mut view.rows),
+                    sort: view.sort,
                     results: self.results.replace(None),
                     selected: current_selected,
                     top: current_top,
@@ -1461,13 +1513,30 @@ impl App {
                         .restored
                         .or_else(|| result.backup.map(|packed| Arc::new(packed.unpack())));
                     if let Some(tree) = restored {
-                        self.view.borrow_mut().tree = Some(tree);
-                        self.view.borrow_mut().rows = suspended.rows;
+                        let in_tree = suspended.results.is_none();
+                        let anchors = if in_tree {
+                            [suspended.selected, suspended.top]
+                        } else {
+                            [self.tree_selection.get(), self.tree_top.get()]
+                        };
+                        let [selected, top] = self.view.borrow_mut().restore(
+                            tree,
+                            suspended.rows,
+                            suspended.sort,
+                            anchors,
+                        );
+                        self.tree_selection.set(selected);
+                        self.tree_top.set(top);
                         self.results.replace(suspended.results);
                         self.update_columns();
                         self.update_rows();
-                        self.select_row(suspended.selected);
-                        self.restore_top_row(suspended.top);
+                        if in_tree {
+                            self.select_row(selected);
+                            self.restore_top_row(top);
+                        } else {
+                            self.select_row(suspended.selected);
+                            self.restore_top_row(suspended.top);
+                        }
                     }
                 }
             } else {
