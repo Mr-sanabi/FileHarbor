@@ -87,8 +87,8 @@ impl Drop for Table {
 
 fn fraction(tree: &Tree, id: usize) -> Option<f64> {
     let node = &tree.nodes[id];
-    let total = tree.nodes[node.parent().unwrap_or(id)].logical?;
-    let bytes = node.logical?;
+    let total = tree.nodes[node.parent().unwrap_or(id)].allocated?;
+    let bytes = node.allocated?;
     (total != 0).then(|| bytes as f64 / total as f64)
 }
 
@@ -296,7 +296,7 @@ impl App {
             .encode_wide()
             .collect::<Vec<_>>();
         let details = format!(
-            "  •  Size on disk: {}  •  Logical size: {}  •  % of parent uses logical size",
+            "  •  Size on disk: {}  •  Logical size: {}  •  % of parent uses size on disk",
             exact(node.allocated, node.allocated_partial),
             exact(node.logical, node.partial)
         );

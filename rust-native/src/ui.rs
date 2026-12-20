@@ -620,8 +620,9 @@ fn ordered_children(tree: &Tree, parent: usize, sort: Option<(i32, bool)>) -> Co
         let a = &tree.nodes[left];
         let b = &tree.nodes[right];
         let order = match column {
-            1 | 3 => a.logical.cmp(&b.logical),
-            2 => a.allocated.cmp(&b.allocated),
+            1 => a.logical.cmp(&b.logical),
+            // The share of the parent follows the size on disk.
+            2 | 3 => a.allocated.cmp(&b.allocated),
             4 => a.files.cmp(&b.files),
             5 => a.folders.cmp(&b.folders),
             _ => unsafe {
@@ -687,6 +688,24 @@ mod refresh_tests {
             view.tree.as_ref().unwrap().nodes[view.rows[3].node].reference,
             30
         );
+    }
+
+    #[test]
+    fn share_of_parent_follows_the_size_on_disk() {
+        let mut tree = tree(true);
+        for (node, logical, allocated) in [
+            (0, Some(1000), Some(400)),
+            (1, Some(900), Some(100)),
+            (2, Some(100), Some(300)),
+            (3, Some(100), None),
+        ] {
+            tree.nodes[node].logical = logical;
+            tree.nodes[node].allocated = allocated;
+        }
+        let shares = [0, 1, 2, 3].map(|node| tree_table::share(&tree, node));
+        assert_eq!(shares, ["100.0%", "25.0%", "75.0%", "—"]);
+        assert_eq!(*ordered_children(&tree, 0, Some((3, true))), [2, 1]);
+        assert_eq!(*ordered_children(&tree, 0, Some((1, true))), [1, 2]);
     }
 
     #[test]
