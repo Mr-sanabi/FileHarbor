@@ -138,5 +138,17 @@ same path. On a live C: session, the initial scan peaked at 591,921,152
 bytes and the same-root Refresh peaked at 921,960,448 bytes while both
 trees were resident.
 
+After integrating the three MFT fixes, 47 Rust tests and all 12 paired
+release scans passed. On a stable NTFS fixture, IOCTL and raw returned
+the same three nodes with zero errors and skips.
+
+| Drive | Median UI readiness, M5 → integrated M6 | Median peak working set, M5 → integrated M6 |
+|---|---:|---:|
+| C: | 11.585 → 11.574 s | 580,919,296 → 581,304,320 bytes |
+| D: | 1.776 → 1.863 s | 82,907,136 → 83,648,512 bytes |
+
+These are standalone scans on live volumes, with three runs per build
+and drive. They do not measure same-root Refresh.
+
 The previous Python desktop and terminal catalog are preserved in Git at
 commit `0c02a26`. Its README contains the original setup instructions.
