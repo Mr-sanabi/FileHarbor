@@ -357,6 +357,9 @@ struct View {
     sort: Option<(i32, bool)>,
 }
 
+// Size on disk, descending. A new scan starts with this order.
+const LARGEST_FIRST: Option<(i32, bool)> = Some((2, true));
+
 type NodeKey = (u64, PathBuf);
 
 struct RefreshLayout {
@@ -1078,12 +1081,9 @@ impl App {
             );
             ShowWindow(controls.extension, 0);
             SetWindowTextW(controls.edit, path_wide(&self.initial_path).as_ptr());
-            send(
-                controls.extension,
-                0x1501,
-                1,
-                wide("Extension (e.g. jpg)").as_ptr() as isize,
-            );
+            for edit in [controls.edit, controls.extension] {
+                SetWindowSubclass(edit, style::edit_proc, 1, self as *const App as usize);
+            }
             send(controls.list, 0x2005, 1, 0);
             send(controls.list, LVM_FIRST + 54, 0, 0x14420);
             self.row_height();
@@ -1188,6 +1188,10 @@ impl App {
                 if control != 0 {
                     InvalidateRect(control, ptr::null(), 1);
                 }
+            }
+            for edit in [controls.edit, controls.extension] {
+                // RDW_INVALIDATE | RDW_FRAME: the border depends on the theme too.
+                RedrawWindow(edit, ptr::null(), 0, 0x0401);
             }
         }
     }
@@ -1440,7 +1444,10 @@ impl App {
                 .set(self.scan_generation.get().wrapping_add(1));
             self.close_changed_window();
             if !refresh {
-                self.view.replace(View::default());
+                self.view.replace(View {
+                    sort: LARGEST_FIRST,
+                    ..View::default()
+                });
                 self.results.replace(None);
             }
             self.update_columns();
@@ -1668,12 +1675,12 @@ impl App {
             1 => group
                 .and_then(|n| results.duplicates.as_ref()?.groups.get(n))
                 .map_or_else(
-                    || size_text(node.logical, node.partial),
-                    |g| size_text(Some(g.size), false),
+                    || tree_table::bytes(node.logical, node.partial),
+                    |g| tree_table::bytes(Some(g.size), false),
                 ),
             2 => match &results.duplicates {
-                Some(result) => size_text(result.allocated(id), false),
-                None => size_text(node.allocated, node.allocated_partial),
+                Some(result) => tree_table::bytes(result.allocated(id), false),
+                None => tree_table::bytes(node.allocated, node.allocated_partial),
             },
             3 => group.map(|n| (n + 1).to_string()).unwrap_or_default(),
             4 => group
@@ -1682,7 +1689,7 @@ impl App {
                 .unwrap_or_default(),
             5 => group
                 .and_then(|n| results.duplicates.as_ref()?.groups.get(n))
-                .map(|g| size_text(g.allocated, g.allocated_partial))
+                .map(|g| tree_table::bytes(g.allocated, g.allocated_partial))
                 .unwrap_or_default(),
             _ => String::new(),
         }
@@ -2542,6 +2549,10 @@ unsafe extern "system" fn window_proc(
                 }
                 WM_COMMAND => match wparam & 0xffff {
                     ID_PATH if wparam >> 16 == 0x300 => app.update_scan_button(),
+                    // The hint covers the whole field, so repaint it all after each change.
+                    ID_EXTENSION if wparam >> 16 == 0x300 => {
+                        InvalidateRect(app.controls.get().extension, ptr::null(), 1);
+                    }
                     ID_LOCATION => app.location_menu(),
                     ID_SCAN if wparam >> 16 == 0 => app.scan_button(),
                     ID_THEME => {
@@ -2644,7 +2655,10 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             window: Cell::new(0),
             instance,
             controls: Cell::new(Controls::default()),
-            view: RefCell::new(View::default()),
+            view: RefCell::new(View {
+                sort: LARGEST_FIRST,
+                ..View::default()
+            }),
             job: RefCell::new(None),
             search_job: RefCell::new(None),
             folder_dialog: RefCell::new(None),

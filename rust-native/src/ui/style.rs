@@ -15,6 +15,12 @@ unsafe extern "system" {
     fn SetWindowPos(hwnd: Handle, after: Handle, x: i32, y: i32, w: i32, h: i32, flags: u32)
         -> i32;
     fn TrackMouseEvent(event: *mut MouseTracking) -> i32;
+    fn GetWindowRect(window: Handle, rect: *mut Rect) -> i32;
+    fn GetWindowDC(window: Handle) -> Handle;
+    fn GetDC(window: Handle) -> Handle;
+    fn ReleaseDC(window: Handle, dc: Handle) -> i32;
+    fn HideCaret(window: Handle) -> i32;
+    fn ShowCaret(window: Handle) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -440,6 +446,73 @@ unsafe fn paint_status(app: &App, window: Handle, dc: Handle) {
             remaining = &remaining[end_with_space..];
         }
         SelectObject(dc, old_font);
+    }
+}
+
+// Windows draws a light sunken border around an edit control in both themes, and its
+// text hint needs Common Controls 6.
+pub(super) unsafe extern "system" fn edit_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    id: usize,
+    data: usize,
+) -> isize {
+    unsafe {
+        let app = &*(data as *const App);
+        match message {
+            0x0082 => {
+                RemoveWindowSubclass(window, edit_proc, id);
+            }
+            // WM_NCPAINT
+            0x0085 if app.dark.get() => {
+                let mut bounds: Rect = std::mem::zeroed();
+                GetWindowRect(window, &mut bounds);
+                let dc = GetWindowDC(window);
+                if dc != 0 {
+                    let mut edge = Rect {
+                        left: 0,
+                        top: 0,
+                        right: bounds.right - bounds.left,
+                        bottom: bounds.bottom - bounds.top,
+                    };
+                    FrameRect(dc, &edge, app.style.divider);
+                    edge = Rect {
+                        left: 1,
+                        top: 1,
+                        right: edge.right - 1,
+                        bottom: edge.bottom - 1,
+                    };
+                    FrameRect(dc, &edge, app.surface);
+                    ReleaseDC(window, dc);
+                }
+                return 0;
+            }
+            // WM_PAINT
+            0x000f
+                if window == app.controls.get().extension && GetWindowTextLengthW(window) == 0 =>
+            {
+                let result = DefSubclassProc(window, message, wparam, lparam);
+                let mut area: Rect = std::mem::zeroed();
+                GetClientRect(window, &mut area);
+                area.left += app.px(4);
+                HideCaret(window);
+                let dc = GetDC(window);
+                if dc != 0 {
+                    let font = SelectObject(dc, app.font());
+                    SetBkMode(dc, 1);
+                    SetTextColor(dc, if app.dark.get() { 0x949494 } else { 0x727272 });
+                    DrawTextW(dc, wide("e.g. jpg").as_ptr(), -1, &mut area, 0x0820);
+                    SelectObject(dc, font);
+                    ReleaseDC(window, dc);
+                }
+                ShowCaret(window);
+                return result;
+            }
+            _ => {}
+        }
+        DefSubclassProc(window, message, wparam, lparam)
     }
 }
 

@@ -196,11 +196,11 @@ impl App {
         }
         let search = [
             ("Path", 320),
-            ("Logical bytes", 140),
-            ("Allocated bytes", 140),
+            ("Logical size", 120),
+            ("Size on disk", 120),
             ("Group", 70),
             ("Copies", 72),
-            ("Group allocated", 125),
+            ("Group on disk", 125),
         ];
         let count = match results.as_ref() {
             None => 3 + self.table.extra.get().count_ones() as usize,
@@ -512,13 +512,13 @@ impl App {
                 if column != 0 && text.iter().any(|&unit| (48..=57).contains(&unit)) {
                     self.select_numeric_font(dc, &text);
                 }
-                DrawTextW(
-                    dc,
-                    text.as_ptr(),
-                    text.len() as i32,
-                    &mut cell,
-                    0x8824 | if column == 0 { 0 } else { 2 },
-                );
+                // A long result path loses its middle, so the file name stays visible.
+                let format = match column {
+                    0 if tree_mode => 0x8824,
+                    0 => 0xc824,
+                    _ => 0x8826,
+                };
+                DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut cell, format);
             }
             RestoreDC(dc, clip);
         }
