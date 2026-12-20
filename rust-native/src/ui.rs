@@ -910,6 +910,12 @@ impl App {
             ptr::null(),
         );
         DestroyMenu(menu);
+        if choice == 0 {
+            // Windows leaves the click that closed the menu in the queue. On the same button
+            // it would open the menu again. WM_LBUTTONDOWN..WM_LBUTTONDBLCLK, PM_REMOVE
+            let mut click: Message = std::mem::zeroed();
+            PeekMessageW(&mut click, button, 0x0201, 0x0203, 1);
+        }
         choice
     }
 
