@@ -125,8 +125,8 @@ whole-volume reservation build. On C:, median UI readiness was 9.245 s
 for M5 and 9.384 s for M6. On D:, it was 1.515 s and 1.568 s. The separate
 folder smoke test covered Scan, Refresh, Images, Duplicates, an empty
 folder, and an invalid path. A UI fixture covered the toolbar and search
-cancellation at 100%, 125%, and 150% scaling. Owner visual acceptance and
-the remaining Shell, keyboard, and extension-filter checks are pending.
+cancellation at 100%, 125%, and 150% scaling. The later integrated checks
+are recorded below.
 
 The follow-up Refresh check on a controlled NTFS folder verified that
 the expanded branch and selected row survive a successful Refresh and
@@ -156,7 +156,7 @@ The separate prototype packs the previous tree into an in-memory buffer
 on the scan worker, then releases the old tree before the new MFT scan.
 Successful Refresh restores the saved layout. Stop restores the packed
 tree. The experimental build is available locally under
-`.cache/refresh-packed/`. The usual release build still retains the
+`.cache/refresh-packed/`. The baseline for this experiment retained the
 previous tree during Refresh.
 
 On C:, two rounds in alternating build order measured the following
@@ -182,6 +182,39 @@ To repeat the comparison in elevated PowerShell:
 ```powershell
 python -B tools/compare-refresh.py <baseline-exe> <candidate-exe> --rounds 2
 ```
+
+### Integrated Refresh and toolbar validation
+
+The standard build now packs the old tree in memory during Refresh. It
+restores the prior result after Stop or a scan error. After success it
+restores the layout for surviving nodes. The same worker creates the
+snapshot and runs the scan. The table is temporarily empty during Refresh.
+
+The combined build with the Windows resize, repaint and Columns fixes
+passed 48 Rust tests. A live NTFS fixture verified expanded branch and row
+selection after Refresh and Stop, and verified that a double-click does
+not cancel. The folder smoke test covered Scan, Refresh, Images,
+Duplicates, and empty or missing paths.
+
+The native UI test also passed repeated resize in both themes, adding
+the optional Logical size column, preset PNG and custom TXT search,
+the menu key in Files and results, right click, Shift+F10, and opening
+and cancelling the Directory picker. Show in Explorer opened the fixture
+in a new Explorer window. Selection of a different path in the picker,
+full keyboard tab order, and visual acceptance remain open.
+
+Two paired C: runs per build and scenario, in alternating order, measured
+these medians with the same MFT reader and scanner. The baseline was
+`be8f80e`. MB uses 1,000,000 bytes.
+
+| Metric | Baseline | Integrated build |
+|---|---:|---:|
+| Peak working set, successful Refresh | 922.0 MB | 673.5 MB |
+| Refresh until results return | 10.344 s | 10.672 s |
+| Stop until the previous result returns | 39 ms | 250.5 ms |
+| Packed tree after successful Refresh | — | 80.8 MB |
+
+The peak fell by about 27% and remains above the historical 600 MB target.
 
 The previous Python desktop and terminal catalog are preserved in Git at
 commit `0c02a26`. Its README contains the original setup instructions.
