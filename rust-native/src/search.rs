@@ -251,6 +251,8 @@ fn snapshot_candidates(
             }
         } else if node.wof {
             skipped.wof += 1;
+        } else if node.logical == Some(0) {
+            // Empty files are all equal, but they are not copies of anything.
         } else if node.logical.is_some() && !node.skipped && !node.link {
             candidates.push(u32::try_from(id).map_err(|_| "Too many files to search")?);
         } else {
@@ -597,7 +599,7 @@ fn publish(
         }
         for (_, matches) in by_digest.entries {
             check_cancelled(cancelled)?;
-            if matches.len() > 1 {
+            if size != 0 && matches.len() > 1 {
                 if let Some(group) = duplicate_group(matches, size, cancelled)? {
                     groups.push(group);
                 }
@@ -920,6 +922,36 @@ mod tests {
             find_duplicates(&tree, &root.0, folder, &cancel).unwrap_err(),
             "Search cancelled"
         );
+    }
+
+    #[test]
+    fn empty_files_are_not_duplicates() {
+        let root = TempRoot::new();
+        let mut tree = tree();
+        for (name, size) in [("a", 0), ("b", 0), ("emptied-a", 3), ("emptied-b", 3)] {
+            let id = add(&mut tree, 0, name, Some(size));
+            fs::write(node_path(&root.0, &tree.nodes, id), b"").unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let found = find_duplicates(&tree, &root.0, 0, &cancel).unwrap();
+        assert!(found.groups.is_empty());
+        assert_eq!(found.skipped, DuplicateSkips::default());
+        assert_eq!(found.changed.len(), 2);
+        let retried = recheck_duplicates(&tree, &root.0, &found, &cancel).unwrap();
+        assert!(retried.groups.is_empty() && retried.changed.is_empty());
+    }
+
+    #[test]
+    fn reading_a_file_does_not_block_moving_or_deleting_it() {
+        let root = TempRoot::new();
+        let path = root.0.join("file");
+        let moved = root.0.join("moved");
+        fs::write(&path, b"abc").unwrap();
+        let content = Content::open(&path, None).unwrap();
+        fs::rename(&path, &moved).unwrap();
+        fs::remove_file(&moved).unwrap();
+        assert!(Content::open(&moved, None).is_err());
+        drop(content);
     }
 
     #[test]

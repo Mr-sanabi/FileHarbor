@@ -13,7 +13,8 @@ const OFFLINE_OR_RECALL: u32 = 0x1000 | 0x40000 | 0x400000;
 const COMPRESSED_OR_SPARSE: u32 = 0x800 | 0x200;
 const OPEN_NO_RECALL: u32 = 0x00100000;
 const OPEN_REPARSE_POINT: u32 = 0x00200000;
-const SHARE_READ: u32 = 1;
+// Let other programs move or delete a file while it is read. Publication checks it again.
+const SHARE_READ_DELETE: u32 = 1 | 4;
 const SHA256_ALGORITHM: [u16; 7] = [83, 72, 65, 50, 53, 54, 0];
 
 #[link(name = "kernel32")]
@@ -125,7 +126,7 @@ impl Content {
         let expected = crate::windows_path::extended(path)?;
         let file = OpenOptions::new()
             .read(true)
-            .share_mode(SHARE_READ)
+            .share_mode(SHARE_READ_DELETE)
             .custom_flags(OPEN_REPARSE_POINT | OPEN_NO_RECALL)
             .open(&expected)?;
         // Reject ancestor junction changes before reading any file data.
