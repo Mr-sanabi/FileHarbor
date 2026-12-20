@@ -192,6 +192,9 @@ struct DrawItem {
     data: usize,
 }
 
+/// A control with its new left, top, width and height.
+type Placement = (Handle, [i32; 4]);
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
@@ -244,6 +247,18 @@ unsafe extern "system" {
     fn UpdateWindow(window: Handle) -> i32;
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
     fn MoveWindow(window: Handle, x: i32, y: i32, width: i32, height: i32, repaint: i32) -> i32;
+    fn BeginDeferWindowPos(count: i32) -> Handle;
+    fn DeferWindowPos(
+        batch: Handle,
+        window: Handle,
+        after: Handle,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> Handle;
+    fn EndDeferWindowPos(batch: Handle) -> i32;
     fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
     fn CreatePopupMenu() -> Handle;
     fn AppendMenuW(menu: Handle, flags: u32, id: usize, title: *const u16) -> i32;
@@ -813,6 +828,27 @@ unsafe fn apply_system_theme(window: Handle, list: Handle, header: Handle, dark:
     }
 }
 
+// Move every control in one step. Windows copies the pixels of a moved control, so
+// moving them in turn lets a control carry along pixels of its new neighbors.
+unsafe fn place_controls(placements: &[Placement]) {
+    unsafe {
+        let mut batch = BeginDeferWindowPos(placements.len() as i32);
+        for &(control, [x, y, width, height]) in placements {
+            if batch == 0 {
+                break;
+            }
+            // SWP_NOZORDER | SWP_NOACTIVATE
+            batch = DeferWindowPos(batch, control, 0, x, y, width, height, 0x0014);
+        }
+        if batch == 0 || EndDeferWindowPos(batch) == 0 {
+            for &(control, [x, y, width, height]) in placements {
+                MoveWindow(control, x, y, width, height, 1);
+                InvalidateRect(control, ptr::null(), 1);
+            }
+        }
+    }
+}
+
 impl App {
     unsafe fn show_popup(&self, menu: Handle, button: Handle) -> i32 {
         let mut rect = std::mem::zeroed();
@@ -966,11 +1002,13 @@ impl App {
             let height = size.bottom;
             let pad = self.px(12);
             let gap = self.px(6);
-            let top = self.toolbar(width);
+            let mut placements = Vec::with_capacity(15);
+            let top = self.toolbar(width, &mut placements);
             let bottom = height - self.px(32);
             let content = (width - 2 * pad).max(0);
-            MoveWindow(controls.list, pad, top, content, (bottom - top).max(0), 1);
-            MoveWindow(controls.status, pad, bottom + gap, content, self.px(22), 1);
+            placements.push((controls.list, [pad, top, content, (bottom - top).max(0)]));
+            placements.push((controls.status, [pad, bottom + gap, content, self.px(22)]));
+            place_controls(&placements);
             if let Some(results) = self.results.borrow().as_ref() {
                 let numeric = if results.duplicates.is_some() {
                     547

@@ -243,19 +243,19 @@ impl App {
         );
     }
 
-    pub(super) unsafe fn toolbar(&self, width: i32) -> i32 {
+    pub(super) fn toolbar(&self, width: i32, placements: &mut Vec<Placement>) -> i32 {
         let c = self.controls.get();
         let pad = self.px(12);
         let gap = self.px(6);
         let h = self.px(30);
         let right = width - pad;
-        let place = |control, x, y, w| {
+        let mut place = |control, x, y, w| {
             let inset = if control == c.edit || control == c.extension {
                 self.px(3)
             } else {
                 0
             };
-            MoveWindow(control, x, y + inset, w, h - 2 * inset, 1);
+            placements.push((control, [x, y + inset, w, h - 2 * inset]));
         };
         let location_width = self.px(158);
         let scan_width = self.px(112);
@@ -292,7 +292,7 @@ impl App {
                 .sum::<i32>()
                 - gap
         };
-        let place_group = |group: &[(Handle, i32)], mut x, y| {
+        let mut place_group = |group: &[(Handle, i32)], mut x, y| {
             for &(control, dip) in group.iter().filter(|&&(_, dip)| dip != 0) {
                 let w = self.px(dip);
                 place(control, x, y, w);
