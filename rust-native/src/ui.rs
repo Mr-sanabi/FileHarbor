@@ -1,5 +1,6 @@
 mod changed;
 mod icons;
+mod packed;
 mod style;
 mod toolbar;
 mod tree_table;
@@ -355,16 +356,32 @@ struct View {
     sort: Option<(i32, bool)>,
 }
 
+type NodeKey = (u64, PathBuf);
+
+struct RefreshLayout {
+    serial: u64,
+    selected: Option<NodeKey>,
+    top: Option<NodeKey>,
+    expanded: HashMap<u64, Vec<PathBuf>>,
+}
+
+struct SuspendedView {
+    layout: RefreshLayout,
+    rows: Vec<Row>,
+    results: Option<Results>,
+    selected: usize,
+    top: usize,
+}
+
 impl View {
+    #[cfg(test)]
     fn refresh(&mut self, tree: Tree, selected: usize, top: usize) -> (usize, usize) {
-        let Some(previous) = self
-            .tree
-            .take()
-            .filter(|previous| previous.serial == tree.serial)
-        else {
-            self.show(tree, self.root.clone());
-            return (0, 0);
-        };
+        let layout = self.capture_layout(selected, top);
+        self.apply_layout(tree, layout)
+    }
+
+    fn capture_layout(&self, selected: usize, top: usize) -> Option<RefreshLayout> {
+        let previous = self.tree.as_deref()?;
         let key = |tree: &Tree, node: usize| {
             (
                 tree.nodes[node].reference,
@@ -374,16 +391,34 @@ impl View {
         let anchor = |index| {
             self.rows
                 .get(index)
-                .map(|row: &Row| key(&previous, row.node))
+                .map(|row: &Row| key(previous, row.node))
         };
         let selected = anchor(selected);
         let top = anchor(top);
         let mut expanded = HashMap::<_, Vec<_>>::new();
         for row in self.rows.iter().filter(|row| row.expanded) {
-            let (reference, path) = key(&previous, row.node);
+            let (reference, path) = key(previous, row.node);
             expanded.entry(reference).or_default().push(path);
         }
-        drop(previous);
+        Some(RefreshLayout {
+            serial: previous.serial,
+            selected,
+            top,
+            expanded,
+        })
+    }
+
+    fn apply_layout(&mut self, tree: Tree, layout: Option<RefreshLayout>) -> (usize, usize) {
+        let Some(RefreshLayout {
+            selected,
+            top,
+            expanded,
+            ..
+        }) = layout.filter(|layout| layout.serial == tree.serial)
+        else {
+            self.show(tree, self.root.clone());
+            return (0, 0);
+        };
         let mut restored = (0, 0);
         let root = &self.root;
         Self::rebuild_rows(&tree, &mut self.rows, self.sort, |node, index| {
@@ -655,11 +690,15 @@ fn size_text(value: Option<u64>, partial: bool) -> String {
 }
 
 struct ScanResult {
+    backup: Option<packed::PackedTree>,
+    restored: Option<Arc<Tree>>,
+    packed_bytes: usize,
     tree: Result<Tree, String>,
     seconds: f64,
 }
 
 struct ScanJob {
+    suspended: Option<SuspendedView>,
     cancel: Arc<AtomicBool>,
     result: mpsc::Receiver<ScanResult>,
     started: Instant,
@@ -1213,9 +1252,46 @@ impl App {
             let benchmark = self.benchmark.clone();
             let reader_name = self.reader;
             let worker_root = root.clone();
+            let previous = {
+                let view = self.view.borrow();
+                (view.root == root).then(|| view.tree.clone()).flatten()
+            };
+            let refresh = previous.is_some();
+            let controls = self.controls.get();
+            let current_selected = self.selected().unwrap_or(0);
+            let current_top = send(controls.list, LVM_FIRST + 39, 0, 0).max(0) as usize;
+            let refresh_layout = if refresh {
+                let (selected, top) = if self.results.borrow().is_none() {
+                    (current_selected, current_top)
+                } else {
+                    (self.tree_selection.get(), self.tree_top.get())
+                };
+                self.view.borrow().capture_layout(selected, top)
+            } else {
+                None
+            };
             let worker = std::thread::Builder::new()
                 .name("FileHarbor MFT".into())
                 .spawn(move || {
+                    let mut backup = match previous {
+                        Some(tree) => match packed::PackedTree::pack(&tree) {
+                            Ok(snapshot) => Some(snapshot),
+                            Err(error) => {
+                                let _ = send_result.send(ScanResult {
+                                    backup: None,
+                                    restored: Some(tree),
+                                    packed_bytes: 0,
+                                    tree: Err(format!(
+                                        "Could not allocate a Refresh snapshot: {error}"
+                                    )),
+                                    seconds: started.elapsed().as_secs_f64(),
+                                });
+                                return;
+                            }
+                        },
+                        None => None,
+                    };
+                    let packed_bytes = backup.as_ref().map_or(0, packed::PackedTree::bytes);
                     let worker_started = Instant::now();
                     let tree = match benchmark {
                         Some(events) => scan::scan_measured(&worker_root, reader, &worker_cancel)
@@ -1232,7 +1308,20 @@ impl App {
                             }),
                         None => scan::scan(&worker_root, reader, &worker_cancel),
                     };
+                    let (tree, restored) = if tree.is_err() || worker_cancel.load(Ordering::Relaxed)
+                    {
+                        let error = tree.err().unwrap_or_else(|| "Scan stopped".to_owned());
+                        (
+                            Err(error),
+                            backup.take().map(|packed| Arc::new(packed.unpack())),
+                        )
+                    } else {
+                        (tree, None)
+                    };
                     let _ = send_result.send(ScanResult {
+                        backup,
+                        restored,
+                        packed_bytes,
                         tree,
                         seconds: started.elapsed().as_secs_f64(),
                     });
@@ -1243,11 +1332,19 @@ impl App {
                 self.finish_benchmark(Err(&error.to_string()));
                 return;
             }
-            let refresh = {
-                let view = self.view.borrow();
-                view.tree.is_some() && view.root == root
-            };
+            let suspended = refresh_layout.map(|layout| {
+                let mut view = self.view.borrow_mut();
+                view.tree.take();
+                SuspendedView {
+                    layout,
+                    rows: std::mem::take(&mut view.rows),
+                    results: self.results.replace(None),
+                    selected: current_selected,
+                    top: current_top,
+                }
+            });
             self.job.replace(Some(ScanJob {
+                suspended,
                 cancel,
                 result,
                 started,
@@ -1258,13 +1355,12 @@ impl App {
             self.scan_generation
                 .set(self.scan_generation.get().wrapping_add(1));
             self.close_changed_window();
-            let controls = self.controls.get();
             if !refresh {
                 self.view.replace(View::default());
                 self.results.replace(None);
-                self.update_columns();
-                self.update_rows();
             }
+            self.update_columns();
+            self.update_rows();
             self.status(&format!("{} · Scanning · 0.0 s", self.reader_label()));
             self.update_actions();
             SetFocus(controls.scan);
@@ -1330,18 +1426,48 @@ impl App {
                     return;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => ScanResult {
+                    backup: None,
+                    restored: None,
+                    packed_bytes: 0,
                     tree: Err("Scan worker exited unexpectedly.".into()),
                     seconds: job.started.elapsed().as_secs_f64(),
                 },
             };
             (result, job.cancel.load(Ordering::Relaxed))
         };
-        let job = self.job.replace(None).expect("active scan");
+        let mut job = self.job.replace(None).expect("active scan");
         let controls = self.controls.get();
         unsafe {
             KillTimer(self.window.get(), TIMER);
-            let summary = format!("{} · scan {:.3} s", self.reader_label(), result.seconds);
-            if (cancelled || result.tree.is_err()) && self.refresh_notice.get().is_none() {
+
+            let mut summary = format!("{} · scan {:.3} s", self.reader_label(), result.seconds);
+            if result.packed_bytes != 0 && std::env::var_os("FILEHARBOR_REFRESH_METRICS").is_some()
+            {
+                summary.push_str(&format!(" · packed {} bytes", result.packed_bytes));
+            }
+            let mut outcome = result.tree;
+            if cancelled || outcome.is_err() {
+                if let Some(suspended) = job.suspended.take() {
+                    if cancelled {
+                        outcome = Err("Scan stopped".to_owned());
+                    }
+                    let restored = result
+                        .restored
+                        .or_else(|| result.backup.map(|packed| Arc::new(packed.unpack())));
+                    if let Some(tree) = restored {
+                        self.view.borrow_mut().tree = Some(tree);
+                        self.view.borrow_mut().rows = suspended.rows;
+                        self.results.replace(suspended.results);
+                        self.update_columns();
+                        self.update_rows();
+                        self.select_row(suspended.selected);
+                        self.restore_top_row(suspended.top);
+                    }
+                }
+            } else {
+                drop(result.backup);
+            }
+            if (cancelled || outcome.is_err()) && self.refresh_notice.get().is_none() {
                 self.refresh_notice.set(job.previous_notice);
             }
             if cancelled {
@@ -1351,31 +1477,21 @@ impl App {
                 self.finish_benchmark(Err("Scan stopped"));
                 return;
             }
-            match result.tree {
+            match outcome {
                 Ok(tree) => {
                     let (files, folders) = tree
                         .nodes
                         .first()
                         .map_or((0, 0), |node| (node.files, node.folders));
                     let (errors, skipped) = (tree.errors, tree.skipped);
-                    let in_tree = self.results.borrow().is_none();
-                    let (selected, top) = if in_tree {
-                        (
-                            self.selected().unwrap_or(0),
-                            send(controls.list, LVM_FIRST + 39, 0, 0).max(0) as usize,
-                        )
-                    } else {
-                        (self.tree_selection.get(), self.tree_top.get())
-                    };
                     self.results.replace(None);
-                    let (selected, top) = {
-                        let mut view = self.view.borrow_mut();
-                        if view.root == job.root && view.tree.is_some() {
-                            view.refresh(tree, selected, top)
-                        } else {
-                            view.show(tree, job.root);
-                            (0, 0)
-                        }
+                    let (selected, top) = if let Some(suspended) = job.suspended.take() {
+                        self.view
+                            .borrow_mut()
+                            .apply_layout(tree, Some(suspended.layout))
+                    } else {
+                        self.view.borrow_mut().show(tree, job.root);
+                        (0, 0)
                     };
                     self.tree_selection.set(selected);
                     self.tree_top.set(top);

@@ -4,6 +4,7 @@ import argparse
 import ctypes as C
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import statistics
@@ -19,7 +20,8 @@ spec.loader.exec_module(ui)
 
 
 def run(executable, root, stop_delay, cancel):
-    app = subprocess.Popen([str(executable.resolve()), "--mft-reader", "ioctl"])
+    env = dict(os.environ, FILEHARBOR_REFRESH_METRICS="1")
+    app = subprocess.Popen([str(executable.resolve()), "--mft-reader", "ioctl"], env=env)
     window = handle = None
     try:
         handle = ui.checked(ui.open_process(0x410, False, app.pid))
