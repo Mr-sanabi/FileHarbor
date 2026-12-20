@@ -38,6 +38,8 @@ const GWLP_USERDATA: i32 = -21;
 const WS_CHILD: u32 = 0x40000000;
 const WS_VISIBLE: u32 = 0x10000000;
 const WS_TABSTOP: u32 = 0x00010000;
+const WS_CLIPSIBLINGS: u32 = 0x04000000;
+const WS_CLIPCHILDREN: u32 = 0x02000000;
 const WS_EX_CLIENTEDGE: u32 = 0x00000200;
 const LVM_FIRST: u32 = 0x1000;
 const ID_LOCATION: usize = 101;
@@ -274,6 +276,7 @@ unsafe extern "system" {
     fn DestroyMenu(menu: Handle) -> i32;
     fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
     fn GetKeyState(key: i32) -> i16;
+    fn RedrawWindow(window: Handle, rect: *const Rect, region: Handle, flags: u32) -> i32;
     fn InvalidateRect(window: Handle, rect: *const Rect, erase: i32) -> i32;
     fn GetSysColor(index: i32) -> u32;
     fn GetSysColorBrush(index: i32) -> Handle;
@@ -828,8 +831,8 @@ unsafe fn apply_system_theme(window: Handle, list: Handle, header: Handle, dark:
     }
 }
 
-// Move every control in one step. Windows copies the pixels of a moved control, so
-// moving them in turn lets a control carry along pixels of its new neighbors.
+// Move every control in one step without copying its pixels. A copy can hold pixels of a
+// neighbor or text centered for the old size, and no later paint would replace them.
 unsafe fn place_controls(placements: &[Placement]) {
     unsafe {
         let mut batch = BeginDeferWindowPos(placements.len() as i32);
@@ -837,8 +840,8 @@ unsafe fn place_controls(placements: &[Placement]) {
             if batch == 0 {
                 break;
             }
-            // SWP_NOZORDER | SWP_NOACTIVATE
-            batch = DeferWindowPos(batch, control, 0, x, y, width, height, 0x0014);
+            // SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS
+            batch = DeferWindowPos(batch, control, 0, x, y, width, height, 0x0114);
         }
         if batch == 0 || EndDeferWindowPos(batch) == 0 {
             for &(control, [x, y, width, height]) in placements {
@@ -884,7 +887,7 @@ impl App {
                 ex_style,
                 wide(class).as_ptr(),
                 wide(text).as_ptr(),
-                style | WS_VISIBLE | WS_CHILD,
+                style | WS_VISIBLE | WS_CHILD | WS_CLIPSIBLINGS,
                 0,
                 0,
                 0,
@@ -2263,7 +2266,12 @@ unsafe extern "system" fn window_proc(
         if let Some(app) = app.as_ref() {
             match message {
                 WM_CREATE => return if app.create_controls() { 0 } else { -1 },
-                WM_SIZE => app.layout(),
+                WM_SIZE => {
+                    app.layout();
+                    // Paint before the next frame, which would show the moved controls unpainted.
+                    // RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW
+                    RedrawWindow(window, ptr::null(), 0, 0x0185);
+                }
                 0x007b if wparam as Handle == app.controls.get().list && lparam == -1 => {
                     app.keyboard_menu();
                     return 0;
@@ -2447,7 +2455,7 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             0,
             name.as_ptr(),
             wide("FileHarbor · Rust MFT").as_ptr(),
-            0x00cf0000,
+            0x00cf0000 | WS_CLIPCHILDREN, // WS_OVERLAPPEDWINDOW
             i32::MIN,
             i32::MIN,
             app.px(990),
