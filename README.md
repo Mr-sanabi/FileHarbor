@@ -128,5 +128,15 @@ folder, and an invalid path. A UI fixture covered the toolbar and search
 cancellation at 100%, 125%, and 150% scaling. Owner visual acceptance and
 the remaining Shell, keyboard, and extension-filter checks are pending.
 
+The follow-up Refresh check on a controlled NTFS folder verified that
+the expanded branch and selected row survive a successful Refresh and
+a separate Stop. A native double-click message and a double-click
+notification sent after the first click did not cancel the refresh.
+Shift+F10 opened one native Shell menu for the selected row in Files.
+Two model tests cover changed row indices and a replaced file at the
+same path. On a live C: session, the initial scan peaked at 591,921,152
+bytes and the same-root Refresh peaked at 921,960,448 bytes while both
+trees were resident.
+
 The previous Python desktop and terminal catalog are preserved in Git at
 commit `0c02a26`. Its README contains the original setup instructions.
