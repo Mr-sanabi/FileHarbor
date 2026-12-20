@@ -150,5 +150,38 @@ the same three nodes with zero errors and skips.
 These are standalone scans on live volumes, with three runs per build
 and drive. They do not measure same-root Refresh.
 
+### In-memory Refresh experiment
+
+The separate prototype packs the previous tree into an in-memory buffer
+on the scan worker, then releases the old tree before the new MFT scan.
+Successful Refresh restores the saved layout. Stop restores the packed
+tree. The experimental build is available locally under
+`.cache/refresh-packed/`. The usual release build still retains the
+previous tree during Refresh.
+
+On C:, two rounds in alternating build order measured the following
+medians. Each scenario started a fresh FileHarbor process and completed
+an initial scan before measuring Refresh. Stop was issued one second
+after the button became available.
+
+| Metric | Usual build | Prototype |
+|---|---:|---:|
+| Peak working set, successful Refresh | 920.7 MB | 671.4 MB |
+| Refresh until results return | 9.579 s | 9.680 s |
+| Stop until the previous result returns | 55 ms | 305 ms |
+| Packed tree after successful Refresh | — | 80.6 MB |
+
+Both cancellation runs restored the previous visible row count. The
+prototype passed 48 Rust tests, including a round-trip test of tree data
+and UTF-16 names. The successful Refresh peak fell by about 27%, with
+about 0.10 s added to the median successful Refresh and 0.25 s added to
+the median cancellation. The peak remained above 600 MB.
+
+To repeat the comparison in elevated PowerShell:
+
+```powershell
+python -B tools/compare-refresh.py <baseline-exe> <candidate-exe> --rounds 2
+```
+
 The previous Python desktop and terminal catalog are preserved in Git at
 commit `0c02a26`. Its README contains the original setup instructions.
