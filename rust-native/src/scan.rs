@@ -109,13 +109,14 @@ fn scan_impl(
     })?;
     let mut index = Index::default();
     let limit = record_limit(available_memory());
-    volume.records(
+    let complete = volume.records(
         &geometry,
         reader,
         cancelled,
         read_time,
         |ordinal, record| index.accept(ordinal, record, limit),
     )?;
+    index.lost += usize::from(!complete);
     index.resolve_extensions(cancelled)?;
     let (selected, expected_path) = index.resolve_root(&components, cancelled)?;
     if !components.is_empty() {
@@ -1347,6 +1348,18 @@ mod tests {
         assert!(!tree.nodes[1].partial);
         assert!(tree.nodes[2].partial && tree.nodes[2].allocated_partial);
         assert_eq!(tree.nodes[2].logical, None);
+    }
+
+    #[test]
+    fn file_in_a_folder_created_during_the_scan_leaves_an_incomplete_tree() {
+        let mut index = test_index();
+        index.insert(RESERVED, test_record(ROOT, "file"));
+        // The folder reused a record that had already been passed.
+        let folder = (2 << 48) | (RESERVED + 1);
+        index.insert(RESERVED + 2, test_record(folder, "new"));
+        let tree = build(index, ROOT);
+        assert_incomplete(&tree, 1);
+        assert_eq!(tree.nodes[0].files, 1);
     }
 
     #[test]

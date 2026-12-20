@@ -14,6 +14,8 @@ const VOLUME_DATA: u32 = 0x90064;
 const FILE_RECORD: u32 = 0x90068;
 // NTFS supports at most 2^32 - 1 files. Memory limits used records separately.
 const MAX_RECORDS: u64 = u32::MAX as u64;
+// Each extra pass reads only the records added during the previous one.
+const GROWTH_PASSES: usize = 4;
 const BATCH: usize = 1024 * 1024;
 const BLOCKED: u32 = 0x400 | 0x1000 | 0x40000 | 0x400000;
 const OPEN_REPARSE_NO_RECALL: u32 = 0x00300000;
@@ -323,6 +325,18 @@ impl Geometry {
     fn count(&self) -> u64 {
         self.valid / self.record as u64
     }
+
+    /// Confirm that `now` describes the same volume with an equal or longer MFT.
+    fn check_growth(&self, now: &Self) -> Result<()> {
+        let same_volume = Self {
+            valid: self.valid,
+            ..*now
+        } == *self;
+        if !same_volume || now.valid < self.valid {
+            return Err("MFT geometry changed during enumeration".into());
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Volume(File);
@@ -437,6 +451,7 @@ impl Volume {
     }
 
     /// Enumerate used records. `None` reports a record that could not be decoded.
+    /// Returns `false` when the MFT grew and some of its new records were not read.
     pub fn records(
         &self,
         g: &Geometry,
@@ -444,24 +459,20 @@ impl Volume {
         cancelled: &AtomicBool,
         mut read_time: Option<&mut Duration>,
         mut add: impl FnMut(u64, Option<Record>) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut ioctl_buffer = vec![0; g.record + 15];
         match reader {
-            Reader::Ioctl => {
-                let mut number = g.count() - 1;
-                loop {
+            Reader::Ioctl => follow_growth(g, |low, high| {
+                let next = |number| {
                     check_cancelled(cancelled)?;
                     let (reference, data) = measure_read(&mut read_time, || {
                         self.file_record(g, number, &mut ioctl_buffer)
                     })?;
-                    let ordinal = reference & INDEX_MASK;
-                    add(ordinal, ioctl_record(reference, data))?;
-                    if ordinal == 0 {
-                        break;
-                    }
-                    number = ordinal - 1;
-                }
-            }
+                    Ok((reference & INDEX_MASK, ioctl_record(reference, data)))
+                };
+                enumerate_down(low, high, next, &mut add)?;
+                measure_read(&mut read_time, || self.geometry())
+            }),
             Reader::Raw => {
                 let mut storage = vec![0; BATCH + g.sector as usize - 1];
                 let start = g.start * g.cluster;
@@ -482,7 +493,7 @@ impl Volume {
                 validate_extents(g, &header.runs)?;
                 let mut remaining = g.valid;
                 let mut ordinal = 0;
-                for (offset, clusters) in header.runs {
+                for &(offset, clusters) in &header.runs {
                     let extent = remaining.min(clusters * g.cluster);
                     for relative in (0..extent).step_by(BATCH) {
                         check_cancelled(cancelled)?;
@@ -493,7 +504,7 @@ impl Volume {
                         for data in batch.chunks_exact_mut(g.record) {
                             check_cancelled(cancelled)?;
                             if ordinal == 0 && data != raw_header {
-                                return Err("MFT base changed before the raw scan".into());
+                                check_extents(&header, &mut data.to_vec())?;
                             }
                             if raw_in_use(data) {
                                 add(ordinal, decode(data, true, false).ok())?;
@@ -506,21 +517,19 @@ impl Volume {
                         break;
                     }
                 }
-                if remaining != 0
-                    || measure_read(&mut read_time, || {
-                        self.raw_read(g, start, g.record, &mut storage)
-                    })? != raw_header
-                {
-                    return Err(
-                        "Raw MFT stream truncated or extent map changed during the scan".into(),
-                    );
+                if remaining != 0 {
+                    return Err("Raw MFT stream truncated during the scan".into());
                 }
+                let current = measure_read(&mut read_time, || {
+                    self.raw_read(g, start, g.record, &mut storage)
+                })?;
+                let length = check_extents(&header, current)?;
+                let now = measure_read(&mut read_time, || self.geometry())?;
+                g.check_growth(&now)?;
+                // New records can still be waiting in the cache, where a raw read misses them.
+                Ok(length == g.valid && now.valid == g.valid)
             }
         }
-        if measure_read(&mut read_time, || self.geometry())? != *g {
-            return Err("MFT geometry changed during enumeration".into());
-        }
-        Ok(())
     }
 
     pub fn metrics(&self, reference: u64) -> Result<super::Metrics> {
@@ -554,6 +563,67 @@ impl Volume {
             .ok()
             .and_then(super::timestamp);
         Ok((standard.logical as u64, allocation as u64, modified))
+    }
+}
+
+// `pass` reads the records in a range and then returns the current geometry.
+fn follow_growth(
+    initial: &Geometry,
+    mut pass: impl FnMut(u64, u64) -> Result<Geometry>,
+) -> Result<bool> {
+    let (mut low, mut high) = (0, initial.count());
+    for _ in 0..GROWTH_PASSES {
+        let now = pass(low, high)?;
+        initial.check_growth(&now)?;
+        if now.count() < high {
+            return Err("MFT geometry changed during enumeration".into());
+        }
+        if now.count() == high {
+            return Ok(true);
+        }
+        (low, high) = (high, now.count());
+    }
+    Ok(false)
+}
+
+// `next` returns the used record at or below a number, which can precede the range.
+fn enumerate_down(
+    low: u64,
+    high: u64,
+    mut next: impl FnMut(u64) -> Result<(u64, Option<Record>)>,
+    mut add: impl FnMut(u64, Option<Record>) -> Result<()>,
+) -> Result<()> {
+    let mut end = high;
+    while end > low {
+        let (ordinal, record) = next(end - 1)?;
+        if ordinal < low {
+            break;
+        }
+        add(ordinal, record)?;
+        end = ordinal;
+    }
+    Ok(())
+}
+
+// Growth can only extend the known extents. Return the current MFT length.
+fn check_extents(initial: &Record, data: &mut [u8]) -> Result<u64> {
+    let changed = || String::from("MFT extent map changed during the raw scan");
+    let current = decode(data, true, true).map_err(|_| changed())?;
+    let kept =
+        current.runs.len() >= initial.runs.len()
+            && initial.runs.iter().zip(&current.runs).enumerate().all(
+                |(index, (before, after))| {
+                    let last = index + 1 == initial.runs.len();
+                    before.0 == after.0 && (before.1 == after.1 || last && before.1 < after.1)
+                },
+            );
+    match current.logical {
+        Some(length)
+            if kept && current.sequence == initial.sequence && Some(length) >= initial.logical =>
+        {
+            Ok(length)
+        }
+        _ => Err(changed()),
     }
 }
 
@@ -683,6 +753,110 @@ mod tests {
         for records in [5, MAX_RECORDS + 1] {
             assert!(Geometry::decode(&geometry_reply(records)).is_err());
         }
+    }
+
+    #[test]
+    fn growth_is_followed_until_the_table_stops_growing() {
+        let geometry = |records| Geometry::decode(&geometry_reply(records)).unwrap();
+        let run = |sizes: &[u64]| {
+            let mut sizes = sizes.iter();
+            let mut passes = Vec::new();
+            let result = follow_growth(&geometry(100), |low, high| {
+                passes.push((low, high));
+                Ok(geometry(*sizes.next().unwrap()))
+            });
+            (result, passes)
+        };
+        assert_eq!(run(&[100]), (Ok(true), vec![(0, 100)]));
+        assert_eq!(
+            run(&[120, 121, 121]),
+            (Ok(true), vec![(0, 100), (100, 120), (120, 121)])
+        );
+        let (complete, passes) = run(&[110, 120, 130, 140]);
+        assert_eq!((complete, passes.len()), (Ok(false), GROWTH_PASSES));
+        assert!(run(&[99]).0.is_err());
+        assert!(run(&[120, 110]).0.is_err());
+    }
+
+    #[test]
+    fn growth_check_rejects_a_different_volume() {
+        let initial = Geometry::decode(&geometry_reply(100)).unwrap();
+        let mut other = geometry_reply(120);
+        assert!(initial
+            .check_growth(&Geometry::decode(&other).unwrap())
+            .is_ok());
+        other[0] = 1;
+        assert!(initial
+            .check_growth(&Geometry::decode(&other).unwrap())
+            .is_err());
+    }
+
+    #[test]
+    fn enumeration_visits_each_used_record_in_the_range_once() {
+        let used = [0, 3, 4, 9, 12];
+        let visit = |low, high| {
+            let mut seen = Vec::new();
+            enumerate_down(
+                low,
+                high,
+                |number| {
+                    let found = used.iter().rev().find(|&&ordinal| ordinal <= number);
+                    Ok((*found.unwrap(), None))
+                },
+                |ordinal, _| {
+                    seen.push(ordinal);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            seen
+        };
+        assert_eq!(visit(0, 10), [9, 4, 3, 0]);
+        assert_eq!(visit(10, 13), [12]);
+        assert!(visit(10, 12).is_empty());
+    }
+
+    #[test]
+    fn raw_extent_map_can_grow_but_not_move() {
+        // One-byte run lengths and relative cluster offsets.
+        let header = |length: u64, runs: &[(u8, u8)]| {
+            let clusters: u64 = runs.iter().map(|run| u64::from(run.1)).sum();
+            let mut data = vec![0; 1024];
+            let mut write = |offset: usize, bytes: &[u8]| {
+                data[offset..offset + bytes.len()].copy_from_slice(bytes)
+            };
+            write(0, b"FILE");
+            write(4, &48u16.to_le_bytes());
+            write(6, &3u16.to_le_bytes());
+            write(16, &1u16.to_le_bytes());
+            write(20, &56u16.to_le_bytes());
+            write(22, &1u16.to_le_bytes());
+            write(24, &144u32.to_le_bytes());
+            write(28, &1024u32.to_le_bytes());
+            write(56, &0x80u32.to_le_bytes());
+            write(60, &80u32.to_le_bytes());
+            write(64, &[1]);
+            write(80, &(clusters - 1).to_le_bytes());
+            write(88, &64u16.to_le_bytes());
+            write(96, &(clusters * 4096).to_le_bytes());
+            write(104, &length.to_le_bytes());
+            write(112, &length.to_le_bytes());
+            for (index, &(offset, count)) in runs.iter().enumerate() {
+                write(120 + 3 * index, &[0x11, count, offset]);
+            }
+            write(136, &u32::MAX.to_le_bytes());
+            data
+        };
+        let initial = decode(&mut header(8192, &[(10, 1), (5, 1)]), true, true).unwrap();
+        let check = |length, runs: &[(u8, u8)]| check_extents(&initial, &mut header(length, runs));
+        assert_eq!(check(8192, &[(10, 1), (5, 1)]), Ok(8192));
+        assert_eq!(check(12288, &[(10, 1), (5, 2)]), Ok(12288));
+        assert_eq!(check(12288, &[(10, 1), (5, 1), (9, 1)]), Ok(12288));
+        assert!(check(8192, &[(10, 2), (5, 1)]).is_err());
+        assert!(check(8192, &[(10, 1), (6, 1)]).is_err());
+        assert!(check(4096, &[(10, 1), (5, 1)]).is_err());
+        assert!(check(8192, &[(10, 2)]).is_err());
+        assert!(check_extents(&initial, &mut vec![0; 1024]).is_err());
     }
 
     #[test]
