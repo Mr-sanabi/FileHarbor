@@ -282,7 +282,7 @@ impl App {
             (c.extension_menu, 106),
             (c.extension, if custom { 108 } else { 0 }),
             (c.filter, 78),
-            (c.columns, 94),
+            (c.columns, 102),
         ];
         let group_width = |group: &[(Handle, i32)]| {
             group
