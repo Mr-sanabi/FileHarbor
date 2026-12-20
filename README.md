@@ -43,7 +43,8 @@ when the operation ends.
   keys to browse a branch. A **≥** marks a partial size.
 - Select a directory to filter its immediate children by extension or
   choose **Images**. **Duplicates** searches its subtree using file size and
-  SHA-256. Hard-link paths for one physical file count as one copy. WOF files
+  SHA-256. Files above 64 KiB are first compared by their first and last
+  4 KiB, and only matches are hashed in full. Hard-link paths for one physical file count as one copy. WOF files
   are listed for size reporting and counted separately as skipped in duplicate
   searches. Windows Shell actions are disabled for WOF files.
 - Right-click a tree or result row, or press Shift+F10, for the classic
