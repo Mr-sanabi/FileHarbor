@@ -113,5 +113,20 @@ build retains the preceding whole-volume reservation change, whose measured
 session peak was 600,322,048 bytes. M5 was closed by the owner with the
 strict 600,000,000-byte target still unmet.
 
+### M6 validation
+
+On December 20, 2026, the M6 release passed 29 Rust tests and a live NTFS
+session with eight cycles of scanning C:, cancelling D:, and scanning D:,
+followed by a final C: scan and clean exit. The longest observed Stop
+response was 63 ms. The session peaked at 624,234,496 bytes of working set.
+
+Three paired IOCTL scans per drive and build passed against the M5
+whole-volume reservation build. On C:, median UI readiness was 9.245 s
+for M5 and 9.384 s for M6. On D:, it was 1.515 s and 1.568 s. The separate
+folder smoke test covered Scan, Refresh, Images, Duplicates, an empty
+folder, and an invalid path. A UI fixture covered the toolbar and search
+cancellation at 100%, 125%, and 150% scaling. Owner visual acceptance and
+the remaining Shell, keyboard, and extension-filter checks are pending.
+
 The previous Python desktop and terminal catalog are preserved in Git at
 commit `0c02a26`. Its README contains the original setup instructions.
