@@ -532,7 +532,7 @@ impl Volume {
         }
     }
 
-    pub fn metrics(&self, reference: u64) -> Result<super::Metrics> {
+    pub fn metrics(&self, reference: u64, cloud: bool) -> Result<super::Metrics> {
         let id = FileIdDescriptor {
             size: size_of::<FileIdDescriptor>() as u32,
             kind: 0,
@@ -543,7 +543,9 @@ impl Volume {
             unsafe { OpenFileById(self.0 .0, &id, 0x80, 7, null_mut(), OPEN_REPARSE_NO_RECALL) };
         let file = File::from_open(handle, "Read-only NTFS metadata open by file ID failed")?;
         let basic: BasicInfo = unsafe { file.info(0)? };
-        if basic.attributes & (BLOCKED | 0x10) != 0 {
+        // Windows can hide the cloud reparse point from this process.
+        let blocked = if cloud { 0 } else { BLOCKED };
+        if basic.attributes & (blocked | 0x10) != 0 {
             return Err("File is unavailable or has become a reparse point".into());
         }
         let standard: StandardInfo = unsafe { file.info(1)? };
@@ -651,7 +653,7 @@ fn open_path_metadata(path: &Path) -> Result<File> {
 fn file_reference(file: &File, serial: u64) -> Result<u64> {
     let tag: AttributeTagInfo = unsafe { file.info(9)? };
     let standard: StandardInfo = unsafe { file.info(1)? };
-    if tag.attributes & BLOCKED != 0 || standard.delete_pending != 0 {
+    if tag.attributes & BLOCKED != 0 && !super::is_cloud(tag.tag) || standard.delete_pending != 0 {
         return Err("Path is unavailable or has become a reparse point".into());
     }
     let info: FileIdInfo = unsafe { file.info(18)? };

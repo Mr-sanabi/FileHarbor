@@ -25,6 +25,8 @@ const REPARSE: u32 = 0x400;
 // Bit 0x40000 identifies extended attributes on disk.
 const BLOCKED: u32 = REPARSE | 0x1000 | 0x400000;
 const WOF: u32 = 0x80000017;
+// Every sync provider uses one of the 16 cloud tags, 0x9000001A to 0x9000F01A.
+const CLOUD: u32 = 0x9000001a;
 // Synthetic whole-volume scans peak at 345-402 heap bytes per used record, including the
 // index, the tree and its names. The estimate leaves room for longer names and hard links.
 const BYTES_PER_RECORD: u64 = 512;
@@ -637,10 +639,26 @@ fn register_names(
 
 fn traversable(record: &IndexedRecord) -> bool {
     record.has(IndexedRecord::DIRECTORY)
-        && record.reparse_tag().is_none()
-        && record
-            .attributes()
-            .is_some_and(|flags| flags & BLOCKED == 0)
+        && match record.reparse_tag() {
+            Some(tag) => is_cloud(tag),
+            None => record
+                .attributes()
+                .is_some_and(|flags| flags & BLOCKED == 0),
+        }
+}
+
+fn is_cloud(tag: u32) -> bool {
+    tag & !0xf000 == CLOUD
+}
+
+// The size on disk covers only the part of a cloud file that is stored locally.
+fn cloud_metrics(record: &IndexedRecord) -> Option<Metrics> {
+    let logical = record.logical()?;
+    let resident = record.has(IndexedRecord::RESIDENT);
+    let allocated = record
+        .allocated()
+        .or_else(|| resident.then_some((logical + 7) & !7))?;
+    Some((logical, allocated, record.modified()))
 }
 
 fn parsed_metrics(record: &IndexedRecord) -> Option<Metrics> {
@@ -759,7 +777,9 @@ impl BuildState {
         let reparse_tag = record.reparse_tag();
         let directory = record.has(IndexedRecord::DIRECTORY);
         let link = reparse_tag.is_some() || flags & REPARSE != 0;
-        let blocked = link || flags & BLOCKED != 0;
+        // A cloud entry is an ordinary one that can have no local data yet.
+        let cloud = reparse_tag.is_some_and(is_cloud);
+        let blocked = !cloud && (link || flags & BLOCKED != 0);
         let wof_file = !directory && reparse_tag == Some(WOF);
         let wof = wof_file && flags & (BLOCKED & !REPARSE) == 0;
         let mut hardlink = false;
@@ -775,8 +795,10 @@ impl BuildState {
             (record.logical(), None)
         } else {
             hardlink = record.links > 1;
-            let metrics = if wof {
-                volume.metrics(reference)
+            let metrics = if cloud {
+                cloud_metrics(record).map_or_else(|| volume.metrics(reference, true), Ok)
+            } else if wof {
+                volume.metrics(reference, false)
             } else {
                 self.metrics(volume, record, reference, hardlink)
             };
@@ -800,7 +822,12 @@ impl BuildState {
         let mut node = Node::new(name, Some(parent), directory, logical, allocated);
         node.reference = reference;
         // A successfully measured WOF file has the same link flag as an ordinary entry.
-        node.link = link && (!wof || skipped);
+        // A content search must not read a cloud file that would have to be downloaded.
+        node.link = if cloud {
+            !directory && flags & (BLOCKED & !REPARSE) != 0
+        } else {
+            link && (!wof || skipped)
+        };
         node.skipped = skipped;
         node.wof = wof_file;
         node.set_modified(modified);
@@ -829,7 +856,7 @@ impl BuildState {
                 return Ok(*metrics);
             }
         }
-        let (logical, allocated, modified) = volume.metrics(reference)?;
+        let (logical, allocated, modified) = volume.metrics(reference, false)?;
         if record.logical().is_some_and(|size| size != logical) {
             return Err("File size changed after MFT was read".into());
         }
@@ -1103,12 +1130,42 @@ mod tests {
         assert_eq!(children[&parent].entries[0].name.as_ref(), expected);
         assert_eq!(children[&parent].entries[0].reference, 123);
         assert!(children[&parent].conflicts.is_empty());
-        assert!(!traversable(&IndexedRecord::new(&Record {
-            directory: true,
-            attributes: Some(0),
-            reparse_tag: Some(0xa0000003),
-            ..Record::default()
-        })));
+        let directory = |tag| {
+            traversable(&IndexedRecord::new(&Record {
+                directory: true,
+                attributes: Some(BLOCKED),
+                reparse_tag: Some(tag),
+                ..Record::default()
+            }))
+        };
+        for tag in [0, WOF, 0xa0000003, 0xa000000c, 0x9000001c] {
+            assert!(!directory(tag), "{tag:#x}");
+        }
+        for tag in [0x9000001a, 0x9000601a, 0x9000f01a] {
+            assert!(directory(tag), "{tag:#x}");
+        }
+    }
+
+    #[test]
+    fn cloud_files_count_only_their_local_data() {
+        let file = |logical, allocated, resident| {
+            cloud_metrics(&IndexedRecord::new(&Record {
+                attributes: Some(0x200 | BLOCKED),
+                logical,
+                allocated,
+                resident,
+                data_flags: DATA_SPARSE,
+                reparse_tag: Some(0x9000601a),
+                ..Record::default()
+            }))
+        };
+        assert_eq!(file(Some(9_000), Some(0), false), Some((9_000, 0, None)));
+        assert_eq!(
+            file(Some(9_000), Some(4_096), false),
+            Some((9_000, 4_096, None))
+        );
+        assert_eq!(file(Some(20), None, true), Some((20, 24, None)));
+        assert_eq!(file(None, None, false), None);
     }
 
     #[test]
