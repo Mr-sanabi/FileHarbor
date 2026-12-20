@@ -102,6 +102,13 @@ impl ContentStamp {
             })
     }
 
+    /// The volume serial and file reference that a scan records for this file.
+    #[cfg(test)]
+    pub fn snapshot(self) -> (u64, u64) {
+        let reference = self.identity.id[..8].try_into().unwrap();
+        (self.identity.serial, u64::from_le_bytes(reference))
+    }
+
     pub fn hardlink_identity(self) -> Option<FileIdentity> {
         (self.links > 1).then_some(self.identity)
     }
