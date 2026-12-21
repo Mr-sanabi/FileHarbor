@@ -150,6 +150,10 @@ pub(super) unsafe fn rounded(dc: Handle, area: &Rect, radius: i32, color: u32, b
 }
 
 pub(super) unsafe fn text(dc: Handle, value: &[u16], area: &Rect, color: u32, format: u32) {
+    // An empty slice has a dangling pointer, which DrawTextW must not see.
+    if value.is_empty() {
+        return;
+    }
     let mut bounds = Rect { ..*area };
     unsafe {
         SetBkMode(dc, 1);
@@ -160,6 +164,9 @@ pub(super) unsafe fn text(dc: Handle, value: &[u16], area: &Rect, color: u32, fo
 
 /// Width of a single line of text in the current font.
 pub(super) unsafe fn text_width(dc: Handle, value: &[u16]) -> i32 {
+    if value.is_empty() {
+        return 0;
+    }
     let mut bounds = Rect {
         left: 0,
         top: 0,
