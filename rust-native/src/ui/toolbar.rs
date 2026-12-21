@@ -253,9 +253,13 @@ impl App {
             // The button fits its label.
             self.layout();
         }
+        // Scan needs a path; Stop needs none.
+        let has_path = cancellation.is_some() || !self.path().as_os_str().is_empty();
         EnableWindow(
             scan,
-            i32::from(cancellation != Some(true) && self.folder_dialog.borrow().is_none()),
+            i32::from(
+                cancellation != Some(true) && has_path && self.folder_dialog.borrow().is_none(),
+            ),
         );
     }
 

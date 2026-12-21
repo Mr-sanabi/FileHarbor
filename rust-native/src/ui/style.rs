@@ -285,7 +285,8 @@ impl App {
             let pressed = item.state & 1 != 0;
             let hover = self.style.hovered.get() == item.window && !disabled;
             let focused = item.state & 16 != 0 && item.state & 0x200 == 0;
-            let label = if id == ID_MORE {
+            // Settings and Dismiss show only their icon; the text names them for accessibility.
+            let label = if id == ID_MORE || id == ID_DISMISS {
                 Vec::new()
             } else {
                 window_text(item.window)

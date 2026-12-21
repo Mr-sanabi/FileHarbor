@@ -127,31 +127,6 @@ pub(super) unsafe fn fill(dc: Handle, area: &Rect, color: u32) {
     }
 }
 
-/// A one-pixel border inside `area`.
-pub(super) unsafe fn frame(dc: Handle, area: &Rect, color: u32) {
-    let edges = [
-        Rect {
-            bottom: area.top + 1,
-            ..*area
-        },
-        Rect {
-            top: area.bottom - 1,
-            ..*area
-        },
-        Rect {
-            right: area.left + 1,
-            ..*area
-        },
-        Rect {
-            left: area.right - 1,
-            ..*area
-        },
-    ];
-    for edge in &edges {
-        unsafe { fill(dc, edge, color) };
-    }
-}
-
 /// A filled rectangle with rounded corners and a one-pixel border.
 pub(super) unsafe fn rounded(dc: Handle, area: &Rect, radius: i32, color: u32, border: u32) {
     unsafe {

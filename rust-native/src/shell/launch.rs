@@ -209,19 +209,18 @@ pub(super) fn check_current() -> Result<(), String> {
 
 pub(crate) fn restart_scan_as_administrator(
     window: Handle,
-    root: &Path,
+    root: Option<&Path>,
     reader: &str,
 ) -> Result<bool, String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let executable = path_wide(&exe);
     let verb = wide("runas");
     let mut parameters = Vec::new();
-    for argument in [
-        OsStr::new("--mft-reader"),
-        OsStr::new(reader),
-        OsStr::new("--scan-root"),
-        root.as_os_str(),
-    ] {
+    let mut arguments = vec![OsStr::new("--mft-reader"), OsStr::new(reader)];
+    if let Some(root) = root {
+        arguments.extend([OsStr::new("--scan-root"), root.as_os_str()]);
+    }
+    for argument in arguments {
         quoted(&mut parameters, argument);
     }
     parameters.push(0);

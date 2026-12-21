@@ -2,6 +2,7 @@ mod changed;
 mod format;
 mod packed;
 mod paint;
+mod start;
 mod style;
 mod theme;
 mod toolbar;
@@ -296,13 +297,12 @@ unsafe extern "system" {
     ) -> i32;
     fn DestroyMenu(menu: Handle) -> i32;
     fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
+    fn ScreenToClient(window: Handle, point: *mut Point) -> i32;
+    fn GetCursorPos(point: *mut Point) -> i32;
     fn GetKeyState(key: i32) -> i16;
     fn RedrawWindow(window: Handle, rect: *const Rect, region: Handle, flags: u32) -> i32;
     fn InvalidateRect(window: Handle, rect: *const Rect, erase: i32) -> i32;
-    fn GetSysColor(index: i32) -> u32;
-    fn GetSysColorBrush(index: i32) -> Handle;
     fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
-    fn FrameRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
     fn BeginPaint(window: Handle, paint: *mut Paint) -> Handle;
     fn EndPaint(window: Handle, paint: *const Paint) -> i32;
     fn DrawTextW(dc: Handle, text: *const u16, len: i32, rect: *mut Rect, format: u32) -> i32;
@@ -1125,6 +1125,9 @@ struct App {
     reader: &'static str,
     initial_path: Option<PathBuf>,
     elevated: bool,
+    start: start::Start,
+    /// Choose folder scans the folder it picks; the Open menu only fills in the path.
+    scan_chosen: Cell<bool>,
     benchmark: Option<Events>,
 }
 
@@ -1394,6 +1397,7 @@ impl App {
             let bottom = (height - status).max(top);
             placements.push((controls.list, [0, top, width, bottom - top]));
             placements.push((controls.status, [0, bottom, width, status]));
+            self.place_start(width, &mut placements);
             let mut chrome = self.chrome.get();
             chrome.status = bottom;
             self.chrome.set(chrome);
@@ -1496,7 +1500,9 @@ impl App {
         }
     }
 
-    unsafe fn paint_content(&self, _dc: Handle, _client: &Rect) {}
+    unsafe fn paint_content(&self, dc: Handle, client: &Rect) {
+        unsafe { self.paint_start(dc, client) };
+    }
 
     unsafe fn toggle_theme(&self) {
         unsafe {
@@ -1650,6 +1656,11 @@ impl App {
             match result {
                 Ok(Some(path)) => {
                     SetWindowTextW(controls.edit, path_wide(&path).as_ptr());
+                    if self.scan_chosen.replace(false) {
+                        self.update_actions();
+                        self.start();
+                        return;
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => self.status(&error),
@@ -1853,7 +1864,7 @@ impl App {
                 self.status("Scan cancelled. Administrator permissions are required.");
                 return;
             }
-            match crate::shell::restart_scan_as_administrator(window, root, self.reader) {
+            match crate::shell::restart_scan_as_administrator(window, Some(root), self.reader) {
                 Ok(true) => {
                     PostMessageW(window, WM_CLOSE, 0, 0);
                 }
@@ -2008,6 +2019,13 @@ impl App {
                     self.set_title(Some(&root), false);
                     self.status(&status);
                     self.scan_status.replace(status);
+                    if self.benchmark.is_none() {
+                        let size = self.view.borrow().tree.as_ref().and_then(|tree| {
+                            let root = tree.nodes.first()?;
+                            root.allocated.or(root.logical)
+                        });
+                        self.remember_scan(&root, size.unwrap_or(0));
+                    }
                     self.update_actions();
                     SetFocus(controls.list);
                     if self.benchmark.is_some() {
@@ -2953,6 +2971,26 @@ unsafe extern "system" fn window_proc(
                     return 0;
                 }
                 0x0014 => return 1, // WM_ERASEBKGND: WM_PAINT covers every pixel.
+                // WM_MOUSEMOVE, WM_MOUSELEAVE and WM_LBUTTONUP over the start screen.
+                0x0200 => app.start_mouse_move(lparam as i16 as i32, (lparam >> 16) as i16 as i32),
+                0x02a3 => app.start_mouse_leave(),
+                0x0202 => app.start_click(lparam as i16 as i32, (lparam >> 16) as i16 as i32),
+                0x0201 => app.click_path_box(lparam as i16 as i32, (lparam >> 16) as i16 as i32),
+                // WM_SETCURSOR in the client area.
+                0x0020 if wparam as Handle == window && lparam & 0xffff == 1 => {
+                    let mut point = Point { x: 0, y: 0 };
+                    GetCursorPos(&mut point);
+                    ScreenToClient(window, &mut point);
+                    if !app.start_cursor(point.x, point.y) {
+                        return DefWindowProcW(window, message, wparam, lparam);
+                    }
+                    return 1;
+                }
+                0x0219 => {
+                    // WM_DEVICECHANGE: a drive came or went.
+                    app.refresh_drives();
+                    return 1;
+                }
                 0x000f => {
                     let mut paint: Paint = std::mem::zeroed();
                     let dc = BeginPaint(window, &mut paint);
@@ -3006,6 +3044,15 @@ unsafe extern "system" fn window_proc(
                     ID_BACK => app.back_to_tree(),
                     ID_CHANGED => app.open_changed_window(),
                     ID_MORE => app.more_menu(),
+                    ID_CHOOSE => {
+                        app.scan_chosen.set(true);
+                        app.browse();
+                        if app.folder_dialog.borrow().is_none() {
+                            app.scan_chosen.set(false);
+                        }
+                    }
+                    ID_ELEVATE => app.restart_elevated(),
+                    ID_DISMISS => app.dismiss_banner(),
                     _ => {}
                 },
                 WM_DESTROY => {
@@ -3121,7 +3168,10 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             elevated: crate::shell::current_process_elevated().unwrap_or(false),
             initial_path: root,
             benchmark,
+            start: Default::default(),
+            scan_chosen: Cell::new(false),
         });
+        app.load_start();
         let window = CreateWindowExW(
             0,
             name.as_ptr(),
