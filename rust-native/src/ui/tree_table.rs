@@ -665,7 +665,15 @@ impl App {
                         top,
                         bottom,
                     };
+                    // A semibold number that doesn't fit falls back to the regular weight.
+                    let narrow = numeric
+                        && row.expanded
+                        && paint::text_width(dc, &text) > cell.right - cell.left;
+                    let font = narrow.then(|| SelectObject(dc, self.font()));
                     paint::text(dc, &text, &cell, colors.text, 0x8824 | alignment(model));
+                    if let Some(font) = font {
+                        SelectObject(dc, font);
+                    }
                 }
             }
             RestoreDC(dc, clip);
