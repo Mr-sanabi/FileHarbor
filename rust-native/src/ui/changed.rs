@@ -47,7 +47,8 @@ impl App {
         if window != 0 {
             unsafe {
                 let list = GetDlgItem(window, FILES);
-                send(list, WM_SETFONT, self.font() as usize, 1);
+                // Paths may need characters Selawik lacks, and the list draws them itself.
+                send(list, WM_SETFONT, self.fallback_font(0) as usize, 1);
                 let header = send(list, LVM_FIRST + 31, 0, 0);
                 send(header, WM_SETFONT, self.medium_font() as usize, 1);
                 for id in [REVEAL, RECHECK, CLOSE] {

@@ -4,6 +4,110 @@ use super::{
     DrawTextW, FillRect, GetStockObject, Handle, Rect, SelectObject, SetBkMode, SetTextColor,
 };
 
+use std::cell::RefCell;
+use std::sync::OnceLock;
+
+/// The design's typeface. It covers Latin text only; other text falls back to Segoe UI,
+/// whose metrics Selawik shares.
+pub(super) static SELAWIK: &[u8] = include_bytes!("../../assets/fonts/Selawik/selawk.ttf");
+pub(super) static SELAWIK_SEMIBOLD: &[u8] =
+    include_bytes!("../../assets/fonts/Selawik/selawksb.ttf");
+
+/// Characters of the Basic Multilingual Plane that a TrueType font maps, from its format 4 cmap.
+fn coverage(font: &[u8]) -> Vec<u64> {
+    let mut bits = vec![0u64; 1024];
+    let read16 = |at: usize| {
+        font.get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+    };
+    let read32 = |at: usize| {
+        font.get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    let tables = read16(4).unwrap_or(0) as usize;
+    let Some(cmap) = (0..tables)
+        .find(|&i| font.get(12 + 16 * i..16 + 16 * i) == Some(b"cmap"))
+        .and_then(|i| read32(20 + 16 * i))
+    else {
+        return bits;
+    };
+    for index in 0..read16(cmap + 2).unwrap_or(0) as usize {
+        let Some(table) = read32(cmap + 8 + 8 * index).map(|offset| cmap + offset) else {
+            continue;
+        };
+        if read16(table) != Some(4) {
+            continue;
+        }
+        let segments = read16(table + 6).unwrap_or(0) as usize / 2;
+        let ends = table + 14;
+        let starts = ends + 2 * segments + 2;
+        for segment in 0..segments {
+            let (Some(start), Some(end)) =
+                (read16(starts + 2 * segment), read16(ends + 2 * segment))
+            else {
+                break;
+            };
+            for unit in start..=end.min(0xfffe) {
+                bits[unit as usize / 64] |= 1 << (unit % 64);
+            }
+        }
+    }
+    bits
+}
+
+/// Whether the design's typeface has every character of a text.
+pub(super) fn covered(value: &[u16]) -> bool {
+    static BITS: OnceLock<Vec<u64>> = OnceLock::new();
+    let bits = BITS.get_or_init(|| {
+        let mut bits = coverage(SELAWIK);
+        for (all, semibold) in bits.iter_mut().zip(coverage(SELAWIK_SEMIBOLD)) {
+            *all &= semibold;
+        }
+        bits
+    });
+    value
+        .iter()
+        .all(|&unit| bits[unit as usize / 64] & (1 << (unit % 64)) != 0)
+}
+
+thread_local! {
+    /// Each design font with the Segoe UI font of the same size and weight.
+    static FALLBACK: RefCell<Vec<(Handle, Handle)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn set_fallback(pairs: Vec<(Handle, Handle)>) {
+    FALLBACK.with(|fallback| *fallback.borrow_mut() = pairs);
+}
+
+/// The font for a text: the given one if it has every character, otherwise its Segoe UI twin.
+pub(super) fn font_for(font: Handle, value: &[u16]) -> Handle {
+    if covered(value) {
+        return font;
+    }
+    FALLBACK.with(|fallback| {
+        fallback
+            .borrow()
+            .iter()
+            .find(|pair| pair.0 == font)
+            .map_or(font, |pair| pair.1)
+    })
+}
+
+/// Selects the fallback font into `dc` while `draw` runs, when the text needs it.
+unsafe fn with_text_font<T>(dc: Handle, value: &[u16], draw: impl FnOnce() -> T) -> T {
+    unsafe {
+        let current = GetCurrentObject(dc, 6); // OBJ_FONT
+        let font = font_for(current, value);
+        if font == current {
+            return draw();
+        }
+        let old = SelectObject(dc, font);
+        let result = draw();
+        SelectObject(dc, old);
+        result
+    }
+}
+
 const SIDE: usize = 48;
 pub(super) type Mask = [u8; SIDE * SIDE];
 
@@ -62,6 +166,7 @@ struct GradientRect {
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn SetDCBrushColor(dc: Handle, color: u32) -> u32;
+    fn GetCurrentObject(dc: Handle, kind: u32) -> Handle;
     fn SetDCPenColor(dc: Handle, color: u32) -> u32;
     fn RoundRect(dc: Handle, left: i32, top: i32, right: i32, bottom: i32, w: i32, h: i32) -> i32;
     fn CreateCompatibleDC(dc: Handle) -> Handle;
@@ -158,7 +263,9 @@ pub(super) unsafe fn text(dc: Handle, value: &[u16], area: &Rect, color: u32, fo
     unsafe {
         SetBkMode(dc, 1);
         SetTextColor(dc, color);
-        DrawTextW(dc, value.as_ptr(), value.len() as i32, &mut bounds, format);
+        with_text_font(dc, value, || {
+            DrawTextW(dc, value.as_ptr(), value.len() as i32, &mut bounds, format)
+        });
     }
 }
 
@@ -174,13 +281,15 @@ pub(super) unsafe fn text_width(dc: Handle, value: &[u16]) -> i32 {
         bottom: 0,
     };
     unsafe {
-        DrawTextW(
-            dc,
-            value.as_ptr(),
-            value.len() as i32,
-            &mut bounds,
-            0x0c20, // DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE
-        );
+        with_text_font(dc, value, || {
+            DrawTextW(
+                dc,
+                value.as_ptr(),
+                value.len() as i32,
+                &mut bounds,
+                0x0c20, // DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE
+            )
+        });
     }
     bounds.right
 }
@@ -348,6 +457,19 @@ pub(super) unsafe fn share_gradient(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selawik_covers_latin_and_falls_back_for_cyrillic() {
+        let text = |value: &str| value.encode_utf16().collect::<Vec<_>>();
+        assert!(covered(&text("Allocated 303.6 GB · 54.2 % › …")));
+        assert!(!covered(&text("первый.png")));
+        assert!(!covered(&text("≥303.6 GB")));
+        // Without a registered twin the font stays as it is.
+        assert_eq!(font_for(7, &text("первый")), 7);
+        set_fallback(vec![(7, 9)]);
+        assert_eq!(font_for(7, &text("первый")), 9);
+        assert_eq!(font_for(7, &text("steam")), 7);
+    }
 
     #[test]
     fn resampling_keeps_full_and_empty_coverage() {

@@ -26,6 +26,12 @@ unsafe extern "system" {
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
+    fn AddFontMemResourceEx(
+        data: *const u8,
+        size: u32,
+        reserved: *mut c_void,
+        count: *mut u32,
+    ) -> Handle;
     fn CreateFontW(
         height: i32,
         width: i32,
@@ -46,8 +52,10 @@ unsafe extern "system" {
 
 pub(super) struct Style {
     dpi: Cell<i32>,
-    /// Regular 12 px, semibold 12 px, semibold 13 px and semibold 15 px Segoe UI.
+    /// Regular 12 px, semibold 12 px, semibold 13 px and semibold 15 px Selawik.
     fonts: Cell<[Handle; 4]>,
+    /// The same sizes and weights in Segoe UI, for text Selawik has no characters for.
+    fallback: Cell<[Handle; 4]>,
     hovered: Cell<Handle>,
 }
 
@@ -55,7 +63,7 @@ fn scale(dip: i32, dpi: i32) -> i32 {
     (dip as i64 * dpi as i64 + 48).div_euclid(96) as i32
 }
 
-unsafe fn create_font(dpi: i32, size: i32, weight: i32) -> Handle {
+unsafe fn create_font(dpi: i32, size: i32, weight: i32, face: &str) -> Handle {
     unsafe {
         CreateFontW(
             -scale(size, dpi),
@@ -71,19 +79,26 @@ unsafe fn create_font(dpi: i32, size: i32, weight: i32) -> Handle {
             0,
             5, // CLEARTYPE_QUALITY
             0,
-            wide("Segoe UI").as_ptr(),
+            wide(face).as_ptr(),
         )
     }
 }
 
-unsafe fn fonts(dpi: i32) -> [Handle; 4] {
+/// The design fonts and their Segoe UI twins. Selawik's semibold is a family of its own.
+unsafe fn fonts(dpi: i32) -> ([Handle; 4], [Handle; 4]) {
+    let sizes = [(12, 400), (12, 600), (13, 600), (15, 600)];
     unsafe {
-        [
-            create_font(dpi, 12, 400),
-            create_font(dpi, 12, 600),
-            create_font(dpi, 13, 600),
-            create_font(dpi, 15, 600),
-        ]
+        let design = sizes.map(|(size, weight)| {
+            let face = if weight == 400 {
+                "Selawik"
+            } else {
+                "Selawik Semibold"
+            };
+            create_font(dpi, size, weight, face)
+        });
+        let fallback = sizes.map(|(size, weight)| create_font(dpi, size, weight, "Segoe UI"));
+        paint::set_fallback(design.into_iter().zip(fallback).collect());
+        (design, fallback)
     }
 }
 
@@ -92,9 +107,15 @@ impl Style {
         unsafe {
             SetProcessDpiAwarenessContext(-4); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
             let dpi = GetDpiForSystem() as i32;
+            // Private to this process; Windows releases the fonts when it exits.
+            for data in [paint::SELAWIK, paint::SELAWIK_SEMIBOLD] {
+                AddFontMemResourceEx(data.as_ptr(), data.len() as u32, ptr::null_mut(), &mut 0);
+            }
+            let (fonts, fallback) = fonts(dpi);
             Self {
                 dpi: Cell::new(dpi),
-                fonts: Cell::new(fonts(dpi)),
+                fonts: Cell::new(fonts),
+                fallback: Cell::new(fallback),
                 hovered: Cell::new(0),
             }
         }
@@ -103,7 +124,7 @@ impl Style {
 
 impl Drop for Style {
     fn drop(&mut self) {
-        for font in self.fonts.get() {
+        for font in self.fonts.get().into_iter().chain(self.fallback.get()) {
             unsafe { DeleteObject(font) };
         }
     }
@@ -138,6 +159,28 @@ impl App {
         self.style_font(0)
     }
 
+    /// The Segoe UI twin of a design font, for lists that draw text themselves.
+    pub(super) fn fallback_font(&self, index: usize) -> Handle {
+        self.style.fallback.get()[index]
+    }
+
+    /// An edit shows its text in Selawik when it can, otherwise in Segoe UI.
+    pub(super) unsafe fn fit_edit_fonts(&self) {
+        let c = self.controls.get();
+        for edit in [c.edit, c.extension] {
+            if edit == 0 {
+                continue;
+            }
+            unsafe {
+                let font = paint::font_for(self.font(), &window_text(edit));
+                if send(edit, 0x0031, 0, 0) as Handle != font {
+                    // WM_GETFONT differs: switch without a redraw flicker of the old text.
+                    send(edit, WM_SETFONT, font as usize, 1);
+                }
+            }
+        }
+    }
+
     pub(super) fn medium_font(&self) -> Handle {
         self.style_font(1)
     }
@@ -161,7 +204,9 @@ impl App {
     pub(super) unsafe fn change_dpi(&self, dpi: i32, bounds: &Rect) {
         unsafe {
             self.style.dpi.set(dpi);
-            let old = self.style.fonts.replace(fonts(dpi));
+            let (fonts, fallback) = fonts(dpi);
+            let old = self.style.fonts.replace(fonts);
+            let old_fallback = self.style.fallback.replace(fallback);
             let c = self.controls.get();
             for control in [
                 c.edit,
@@ -186,7 +231,8 @@ impl App {
                 send(control, WM_SETFONT, self.font() as usize, 1);
             }
             self.update_changed_fonts();
-            for font in old {
+            self.fit_edit_fonts();
+            for font in old.into_iter().chain(old_fallback) {
                 DeleteObject(font);
             }
             self.update_icon();

@@ -3028,9 +3028,13 @@ unsafe extern "system" fn window_proc(
                     app.notify(lparam)
                 }
                 WM_COMMAND => match wparam & 0xffff {
-                    ID_PATH if wparam >> 16 == 0x300 => app.update_scan_button(),
+                    ID_PATH if wparam >> 16 == 0x300 => {
+                        app.fit_edit_fonts();
+                        app.update_scan_button();
+                    }
                     // The hint covers the whole field, so repaint it all after each change.
                     ID_EXTENSION if wparam >> 16 == 0x300 => {
+                        app.fit_edit_fonts();
                         InvalidateRect(app.controls.get().extension, ptr::null(), 1);
                     }
                     ID_LOCATION => app.location_menu(),
