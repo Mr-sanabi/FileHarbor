@@ -2907,11 +2907,11 @@ unsafe extern "system" fn header_proc(
             RemoveWindowSubclass(window, header_proc, id);
         } else {
             match message {
-                // HDM_LAYOUT: the design uses a 26 px header.
+                // HDM_LAYOUT: a 28 px header, as in TreeSize.
                 0x1205 if lparam != 0 => {
                     let result = DefSubclassProc(window, message, wparam, lparam);
                     let layout = &*(lparam as *const HeaderLayout);
-                    let height = app.px(26);
+                    let height = app.px(28);
                     (*layout.position).height = height;
                     (*layout.area).top = (*layout.position).y + height;
                     return result;

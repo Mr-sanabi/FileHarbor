@@ -11,6 +11,9 @@ const TREE_COLUMNS: [(i32, &str, i32); 7] = [
     (3, "% of parent", 96),
     (6, "Modified", 92),
 ];
+/// Row height at 100 % scale.
+pub(super) const ROW: i32 = 27;
+
 const RESULT_COLUMNS: [(&str, i32); 6] = [
     ("Path", 420),
     ("Size", 92),
@@ -151,8 +154,9 @@ impl App {
 
     pub(super) unsafe fn row_height(&self) {
         // A shared empty small-image list sets the report row height without per-item data.
-        // The list adds one pixel to the image height: rows are 24 px at 100 % scale.
-        let spacer = ImageList_Create(self.px(16), self.px(24) - 1, 32, 0, 1);
+        // The list adds one pixel to the image height: rows are 27 px at 100 % scale,
+        // as dense as TreeSize.
+        let spacer = ImageList_Create(self.px(16), self.px(ROW) - 1, 32, 0, 1);
         if spacer != 0 {
             send(self.controls.get().list, LVM_FIRST + 3, 1, spacer);
             let old = self.table.spacer.replace(spacer);
@@ -411,10 +415,9 @@ impl App {
             ) != 0
     }
 
-    /// The design's file, folder and drive glyphs, 16 px at 100 % scale.
-    unsafe fn glyph(&self, dc: Handle, kind: Glyph, x: i32, y: i32) {
+    /// The design's file, folder and drive glyphs, drawn `size` pixels square.
+    unsafe fn glyph(&self, dc: Handle, kind: Glyph, x: i32, y: i32, size: i32) {
         let colors = self.palette();
-        let size = self.px(16);
         let layers: &[(&paint::Mask, u32)] = match kind {
             Glyph::Folder => &[
                 (paint::FOLDER_BACK, colors.folder_back),
@@ -559,16 +562,20 @@ impl App {
                             colors.chevron,
                         );
                     }
+                    // The glyphs fill the icon box, as large as TreeSize's icons; Shell icons
+                    // keep their native 16 px.
+                    let glyph = self.px(19);
+                    let (glyph_x, glyph_y) = (left + cell.icon, middle - glyph / 2);
                     let size = self.px(16);
                     let (icon_x, icon_y) = (left + cell.icon + self.px(2), middle - size / 2);
                     if row.files {
-                        self.glyph(dc, Glyph::File, icon_x, icon_y);
+                        self.glyph(dc, Glyph::File, glyph_x, glyph_y, glyph);
                     } else if row.node == 0 && view.root.parent().is_none() {
-                        self.glyph(dc, Glyph::Drive, icon_x, icon_y);
+                        self.glyph(dc, Glyph::Drive, glyph_x, glyph_y, glyph);
                     } else if node.directory {
-                        self.glyph(dc, Glyph::Folder, icon_x, icon_y);
+                        self.glyph(dc, Glyph::Folder, glyph_x, glyph_y, glyph);
                     } else if !self.shell_icon(dc, row.node, icon_x, icon_y, size) {
-                        self.glyph(dc, Glyph::File, icon_x, icon_y);
+                        self.glyph(dc, Glyph::File, glyph_x, glyph_y, glyph);
                     }
                     let bar_left = left + cell.bar;
                     let bar_right = x - self.px(4);
@@ -576,7 +583,7 @@ impl App {
                         if let Some(value) = fraction {
                             let length = ((bar_right - bar_left) as f64 * value.clamp(0., 1.))
                                 .round() as i32;
-                            let height = self.px(20);
+                            let height = self.px(ROW - 4);
                             paint::fill(
                                 dc,
                                 &Rect {
@@ -712,7 +719,7 @@ impl App {
                 let size = self.px(16);
                 let y = (area.top + area.bottom - size) / 2;
                 if !self.shell_icon(dc, id, cell.left, y, size) {
-                    self.glyph(dc, Glyph::File, cell.left, y);
+                    self.glyph(dc, Glyph::File, cell.left, y, size);
                 }
                 cell.left += size + pad;
                 // A long path loses its middle, so the file name stays visible.
