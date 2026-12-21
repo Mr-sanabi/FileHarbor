@@ -821,11 +821,7 @@ impl View {
         let node = &tree.nodes[row.node];
         let summary = row.files.then(|| self.files_summary(tree, row.node));
         let counted = |value: u64, partial: bool| {
-            format!(
-                "{}{}",
-                if partial { "≥ " } else { "" },
-                format::count(value)
-            )
+            format!("{}{}", if partial { "≥" } else { "" }, format::count(value))
         };
         match column {
             0 => {
@@ -1473,9 +1469,31 @@ impl App {
         }
     }
 
+    /// The scan reports no fraction done, so the line shows an indeterminate segment that
+    /// sweeps across once every 1.6 seconds.
     unsafe fn paint_progress(&self, dc: Handle, area: &Rect) {
         let colors = self.palette();
-        unsafe { paint::fill(dc, area, colors.progress_track) };
+        let elapsed = self
+            .job
+            .borrow()
+            .as_ref()
+            .map_or(0., |job| job.started.elapsed().as_secs_f64());
+        let width = area.right - area.left;
+        let segment = width / 4;
+        let phase = elapsed % 1.6 / 1.6;
+        let left = area.left - segment + ((width + segment) as f64 * phase) as i32;
+        unsafe {
+            paint::fill(dc, area, colors.progress_track);
+            paint::fill(
+                dc,
+                &Rect {
+                    left: left.max(area.left),
+                    right: (left + segment).min(area.right),
+                    ..*area
+                },
+                colors.accent,
+            );
+        }
     }
 
     unsafe fn paint_content(&self, _dc: Handle, _client: &Rect) {}

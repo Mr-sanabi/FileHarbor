@@ -101,7 +101,7 @@ pub(super) fn bytes(value: Option<u64>, partial: bool) -> String {
     let Some(value) = value else {
         return "—".into();
     };
-    let prefix = if partial { "≥ " } else { "" };
+    let prefix = if partial { "≥" } else { "" };
     format!("{prefix}{}", format::size(value))
 }
 
@@ -656,8 +656,11 @@ impl App {
                     }
                 }
                 _ => {
+                    // Numbers may use the left padding: `≥1,204,511` in semibold fills
+                    // the 72 px Files column.
+                    let numeric = alignment(model) == 2;
                     let cell = Rect {
-                        left: left + pad,
+                        left: left + if numeric { self.px(2) } else { pad },
                         right: x - pad,
                         top,
                         bottom,
@@ -731,7 +734,7 @@ mod tests {
     fn tree_sizes_keep_unknown_partial_and_binary_units_distinct() {
         assert_eq!(bytes(None, false), "—");
         assert_eq!(bytes(Some(0), false), "0 B");
-        assert_eq!(bytes(Some(1023), true), "≥ 1023 B");
+        assert_eq!(bytes(Some(1023), true), "≥1023 B");
         assert_eq!(bytes(Some(1536), false), "1.5 KB");
         assert_eq!(bytes(Some(1 << 40), false), "1.0 TB");
     }
