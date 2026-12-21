@@ -1,7 +1,9 @@
 mod changed;
-mod icons;
+mod format;
 mod packed;
+mod paint;
 mod style;
+mod theme;
 mod toolbar;
 mod tree_table;
 const ID_COLUMNS: usize = 115;
@@ -41,7 +43,6 @@ const WS_VISIBLE: u32 = 0x10000000;
 const WS_TABSTOP: u32 = 0x00010000;
 const WS_CLIPSIBLINGS: u32 = 0x04000000;
 const WS_CLIPCHILDREN: u32 = 0x02000000;
-const WS_EX_CLIENTEDGE: u32 = 0x00000200;
 const LVM_FIRST: u32 = 0x1000;
 const ID_LOCATION: usize = 101;
 const ID_SCAN: usize = 102;
@@ -57,13 +58,12 @@ const ID_DUPLICATES: usize = 111;
 const ID_BACK: usize = 112;
 const ID_MORE: usize = 113;
 const ID_CHANGED: usize = 114;
+const ID_CHOOSE: usize = 117;
+const ID_ELEVATE: usize = 118;
+const ID_DISMISS: usize = 119;
 const TIMER: usize = 1;
 const SEARCH_TIMER: usize = 2;
 const BROWSE_TIMER: usize = 3;
-const DARK_SURFACE: u32 = 0x242424;
-const DARK_BACKGROUND: u32 = 0x1b1b1b;
-const DARK_TEXT: u32 = 0xf0f0f0;
-const LIGHT_TEXT: u32 = 0x252525;
 
 #[repr(C)]
 struct Point {
@@ -72,6 +72,7 @@ struct Point {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Rect {
     left: i32,
     top: i32,
@@ -206,6 +207,12 @@ unsafe extern "system" {
     fn LoadLibraryExW(filename: *const u16, file: Handle, flags: u32) -> Handle;
     fn FreeLibrary(module: Handle) -> i32;
     fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
+    fn GetDiskFreeSpaceExW(
+        path: *const u16,
+        available: *mut u64,
+        total: *mut u64,
+        free: *mut u64,
+    ) -> i32;
     fn CompareStringOrdinal(
         left: *const u16,
         left_len: i32,
@@ -224,6 +231,20 @@ unsafe extern "system" {
     fn SetBkColor(dc: Handle, color: u32) -> u32;
     fn SetBkMode(dc: Handle, mode: i32) -> i32;
     fn SelectObject(dc: Handle, object: Handle) -> Handle;
+    fn CreateCompatibleDC(dc: Handle) -> Handle;
+    fn CreateCompatibleBitmap(dc: Handle, width: i32, height: i32) -> Handle;
+    fn DeleteDC(dc: Handle) -> i32;
+    fn BitBlt(
+        dc: Handle,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        source: Handle,
+        sx: i32,
+        sy: i32,
+        operation: u32,
+    ) -> i32;
 }
 
 #[link(name = "user32")]
@@ -303,6 +324,7 @@ unsafe extern "system" {
     fn TranslateMessage(message: *const Message) -> i32;
     fn DispatchMessageW(message: *const Message) -> isize;
     fn MessageBoxW(owner: Handle, text: *const u16, caption: *const u16, style: u32) -> i32;
+    fn DestroyIcon(icon: Handle) -> i32;
 }
 
 #[link(name = "comctl32")]
@@ -331,7 +353,6 @@ struct Controls {
     scan: Handle,
     list: Handle,
     status: Handle,
-    theme: Handle,
     extension_menu: Handle,
     extension: Handle,
     filter: Handle,
@@ -341,6 +362,21 @@ struct Controls {
     more: Handle,
     changed: Handle,
     columns: Handle,
+    choose: Handle,
+    elevate: Handle,
+    dismiss: Handle,
+}
+
+/// Where the window draws the parts that are not controls.
+#[derive(Clone, Copy, Default)]
+struct Chrome {
+    toolbar: i32,
+    path: Rect,
+    progress: Option<Rect>,
+    tabs: Rect,
+    extension: Option<Rect>,
+    content: i32,
+    status: i32,
 }
 
 struct Row {
@@ -869,28 +905,38 @@ struct App {
     tree_selection: Cell<usize>,
     tree_top: Cell<usize>,
     dark: Cell<bool>,
-    background: Handle,
-    surface: Handle,
+    input_brush: Cell<Handle>,
+    chrome: Cell<Chrome>,
     style: style::Style,
     extension_choice: Cell<Option<toolbar::ExtensionChoice>>,
     table: tree_table::Table,
     images_initialized: Cell<bool>,
     icons: RefCell<HashMap<Option<Vec<u16>>, i32>>,
     reader: &'static str,
-    initial_path: PathBuf,
+    initial_path: Option<PathBuf>,
+    elevated: bool,
     benchmark: Option<Events>,
 }
 
 impl Drop for App {
     fn drop(&mut self) {
-        for brush in [self.background, self.surface] {
-            unsafe { DeleteObject(brush) };
-        }
+        unsafe { DeleteObject(self.input_brush.get()) };
     }
 }
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+/// Free and total bytes of the volume that holds `path`.
+fn volume_space(path: &Path) -> Option<(u64, u64)> {
+    let text = path.to_str()?;
+    let root = text.get(..3).filter(|root| root.ends_with(":\\"))?;
+    let (mut available, mut total, mut free) = (0, 0, 0);
+    // The root is a null-terminated drive path.
+    (unsafe { GetDiskFreeSpaceExW(wide(root).as_ptr(), &mut available, &mut total, &mut free) }
+        != 0)
+        .then_some((free, total))
 }
 
 fn path_wide(path: &Path) -> Vec<u16> {
@@ -1023,23 +1069,17 @@ impl App {
 
     unsafe fn create_controls(&self) -> bool {
         unsafe {
+            let edit = |id| self.control("Edit", "", WS_TABSTOP | 0x0080, 0, id);
             let controls = Controls {
-                location: self.button("Select location ▾", ID_LOCATION),
-                edit: self.control("Edit", "", WS_TABSTOP | 0x0080, WS_EX_CLIENTEDGE, ID_PATH),
+                location: self.button("Open", ID_LOCATION),
+                edit: edit(ID_PATH),
                 scan: self.button("Scan", ID_SCAN),
-                theme: self.button("Light theme", ID_THEME),
-                more: self.button("More actions", ID_MORE),
+                more: self.button("Settings", ID_MORE),
                 back: self.button("Files", ID_BACK),
                 images: self.button("Images", ID_IMAGES),
                 duplicates: self.button("Duplicates", ID_DUPLICATES),
                 extension_menu: self.button("Extension ▾", ID_EXTENSION_MENU),
-                extension: self.control(
-                    "Edit",
-                    "",
-                    WS_TABSTOP | 0x0080,
-                    WS_EX_CLIENTEDGE,
-                    ID_EXTENSION,
-                ),
+                extension: edit(ID_EXTENSION),
                 filter: self.button("Find", ID_FILTER),
                 columns: self.button("Columns ▾", ID_COLUMNS),
                 changed: self.button("Changed files", ID_CHANGED),
@@ -1051,6 +1091,9 @@ impl App {
                     ID_TREE,
                 ),
                 status: self.control("Static", "", 0x00004000, 0, ID_STATUS),
+                choose: self.button("Choose folder…", ID_CHOOSE),
+                elevate: self.button("Restart as administrator", ID_ELEVATE),
+                dismiss: self.button("Dismiss", ID_DISMISS),
             };
             if [
                 controls.edit,
@@ -1058,7 +1101,6 @@ impl App {
                 controls.scan,
                 controls.list,
                 controls.status,
-                controls.theme,
                 controls.extension_menu,
                 controls.extension,
                 controls.images,
@@ -1067,6 +1109,9 @@ impl App {
                 controls.more,
                 controls.changed,
                 controls.columns,
+                controls.choose,
+                controls.elevate,
+                controls.dismiss,
             ]
             .contains(&0)
             {
@@ -1080,9 +1125,15 @@ impl App {
                 self as *const App as usize,
             );
             ShowWindow(controls.extension, 0);
-            SetWindowTextW(controls.edit, path_wide(&self.initial_path).as_ptr());
+            for control in [controls.choose, controls.elevate, controls.dismiss] {
+                ShowWindow(control, 0);
+            }
+            if let Some(path) = &self.initial_path {
+                SetWindowTextW(controls.edit, path_wide(path).as_ptr());
+            }
             for edit in [controls.edit, controls.extension] {
                 SetWindowSubclass(edit, style::edit_proc, 1, self as *const App as usize);
+                send(edit, 0x00d3, 3, 0); // EM_SETMARGINS: no inner margins
             }
             send(controls.list, 0x2005, 1, 0);
             send(controls.list, LVM_FIRST + 54, 0, 0x14420);
@@ -1094,9 +1145,17 @@ impl App {
             }
             self.apply_theme();
             self.update_actions();
-            self.status(&format!("Ready · {}", self.reader_label()));
+            self.status(&self.ready_status());
             self.layout();
             true
+        }
+    }
+
+    fn ready_status(&self) -> String {
+        if self.elevated {
+            format!("Ready · {}", self.reader_label().to_lowercase())
+        } else {
+            "Ready · scanning needs administrator rights".to_owned()
         }
     }
 
@@ -1119,14 +1178,15 @@ impl App {
             GetClientRect(window, &mut size);
             let width = size.right;
             let height = size.bottom;
-            let pad = self.px(12);
-            let gap = self.px(6);
-            let mut placements = Vec::with_capacity(15);
+            let mut placements = Vec::with_capacity(20);
             let top = self.toolbar(width, &mut placements);
-            let bottom = height - self.px(32);
-            let content = (width - 2 * pad).max(0);
-            placements.push((controls.list, [pad, top, content, (bottom - top).max(0)]));
-            placements.push((controls.status, [pad, bottom + gap, content, self.px(22)]));
+            let status = self.px(25);
+            let bottom = (height - status).max(top);
+            placements.push((controls.list, [0, top, width, bottom - top]));
+            placements.push((controls.status, [0, bottom, width, status]));
+            let mut chrome = self.chrome.get();
+            chrome.status = bottom;
+            self.chrome.set(chrome);
             place_controls(&placements);
             if let Some(results) = self.results.borrow().as_ref() {
                 let numeric = if results.duplicates.is_some() {
@@ -1134,17 +1194,122 @@ impl App {
                 } else {
                     280
                 };
-                let name = (content - self.px(numeric + 18)).max(self.px(160));
+                let name = (width - self.px(numeric + 18)).max(self.px(160));
                 send(controls.list, LVM_FIRST + 30, 0, name as isize);
+            }
+            InvalidateRect(window, ptr::null(), 0);
+        }
+    }
+
+    /// Paints the bars and boxes behind the controls, double buffered.
+    unsafe fn paint_window(&self, dc: Handle) {
+        unsafe {
+            let window = self.window.get();
+            let mut client: Rect = std::mem::zeroed();
+            GetClientRect(window, &mut client);
+            let (width, height) = (client.right.max(1), client.bottom.max(1));
+            let memory = CreateCompatibleDC(dc);
+            let bitmap = CreateCompatibleBitmap(dc, width, height);
+            let old = SelectObject(memory, bitmap);
+            let colors = self.palette();
+            let chrome = self.chrome.get();
+            paint::fill(memory, &client, colors.window);
+            let toolbar = Rect {
+                bottom: chrome.toolbar,
+                ..client
+            };
+            paint::fill(memory, &toolbar, colors.bar);
+            paint::fill(
+                memory,
+                &Rect {
+                    bottom: 1,
+                    ..client
+                },
+                colors.bar_line,
+            );
+            paint::fill(memory, &chrome.tabs, colors.bar);
+            paint::fill(
+                memory,
+                &Rect {
+                    top: chrome.tabs.bottom,
+                    bottom: chrome.tabs.bottom + 1,
+                    ..client
+                },
+                colors.bar_line,
+            );
+            let radius = self.px(4);
+            paint::rounded(
+                memory,
+                &chrome.path,
+                radius,
+                colors.input,
+                colors.input_line,
+            );
+            if let Some(area) = chrome.extension {
+                paint::rounded(memory, &area, radius, colors.input, colors.input_line);
+            }
+            if let Some(progress) = chrome.progress {
+                self.paint_progress(memory, &progress);
+            }
+            self.paint_content(memory, &client);
+            BitBlt(dc, 0, 0, width, height, memory, 0, 0, 0x00cc0020);
+            SelectObject(memory, old);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+        }
+    }
+
+    unsafe fn paint_progress(&self, dc: Handle, area: &Rect) {
+        let colors = self.palette();
+        unsafe { paint::fill(dc, area, colors.progress_track) };
+    }
+
+    unsafe fn paint_content(&self, _dc: Handle, _client: &Rect) {}
+
+    unsafe fn toggle_theme(&self) {
+        unsafe {
+            self.dark.set(!self.dark.get());
+            self.apply_theme();
+        }
+    }
+
+    /// The status bar while a scan runs: phase, elapsed time and the scanned location.
+    unsafe fn scan_progress(&self, elapsed: f64, stopping: bool) {
+        let (root, phase) = match self.job.borrow().as_ref() {
+            Some(job) => (
+                job.root.clone(),
+                if stopping { "Stopping" } else { "Scanning" },
+            ),
+            None => return,
+        };
+        unsafe {
+            self.status(&format!(
+                "{phase} · {} · {}\t{}",
+                format::clock(elapsed as u64),
+                root.display(),
+                self.reader_label()
+            ));
+            if let Some(progress) = self.chrome.get().progress {
+                InvalidateRect(self.window.get(), &progress, 0);
             }
         }
     }
 
+    /// The window title names the scanned location.
+    unsafe fn set_title(&self, path: Option<&Path>, scanning: bool) {
+        let title = match path {
+            Some(path) if scanning => format!("FileHarbor — scanning {}", path.display()),
+            Some(path) => format!("FileHarbor — {}", path.display()),
+            None => "FileHarbor".to_owned(),
+        };
+        unsafe { SetWindowTextW(self.window.get(), wide(&title).as_ptr()) };
+    }
+
     fn reader_label(&self) -> &'static str {
         if self.reader == "raw" {
-            "MFT Raw"
+            "Fast scan (raw reader)"
         } else {
-            "MFT IOCTL"
+            "Fast scan"
         }
     }
 
@@ -1155,57 +1320,40 @@ impl App {
             let window = self.window.get();
             let header = send(controls.list, LVM_FIRST + 31, 0, 0);
             apply_system_theme(window, controls.list, header, dark);
+            let old = self
+                .input_brush
+                .replace(CreateSolidBrush(self.palette().input));
+            DeleteObject(old);
             self.color_list(controls.list);
             self.theme_changed_window();
-            SetWindowTextW(
-                controls.theme,
-                wide(if dark != 0 {
-                    "Light theme"
-                } else {
-                    "Dark theme"
-                })
-                .as_ptr(),
-            );
-            for control in [
-                window,
-                header,
-                controls.edit,
-                controls.extension_menu,
-                controls.extension,
-                controls.list,
-                controls.status,
-                controls.location,
-                controls.scan,
-                controls.theme,
-                controls.filter,
-                controls.images,
-                controls.duplicates,
-                controls.back,
-                controls.more,
-                controls.changed,
-                controls.columns,
-            ] {
-                if control != 0 {
-                    InvalidateRect(control, ptr::null(), 1);
-                }
-            }
-            for edit in [controls.edit, controls.extension] {
-                // RDW_INVALIDATE | RDW_FRAME: the border depends on the theme too.
-                RedrawWindow(edit, ptr::null(), 0, 0x0401);
-            }
+            self.update_icon();
+            // RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME
+            RedrawWindow(window, ptr::null(), 0, 0x0485);
         }
     }
 
     unsafe fn color_list(&self, list: Handle) {
         unsafe {
-            let (surface, text) = if self.dark.get() {
-                (DARK_SURFACE, DARK_TEXT)
-            } else {
-                (GetSysColor(5), LIGHT_TEXT)
-            };
-            send(list, LVM_FIRST + 1, 0, surface as isize);
-            send(list, LVM_FIRST + 36, 0, text as isize);
-            send(list, LVM_FIRST + 38, 0, surface as isize);
+            let colors = self.palette();
+            send(list, LVM_FIRST + 1, 0, colors.window as isize);
+            send(list, LVM_FIRST + 36, 0, colors.text as isize);
+            send(list, LVM_FIRST + 38, 0, colors.window as isize);
+        }
+    }
+
+    /// The app icon: the accent frame with three bars, drawn for the current DPI.
+    unsafe fn update_icon(&self) {
+        unsafe {
+            let window = self.window.get();
+            for (kind, size) in [(0, self.px(16)), (1, self.px(32))] {
+                let icon = paint::app_icon(size, theme::DARK.accent);
+                if icon != 0 {
+                    let old = send(window, 0x0080, kind, icon); // WM_SETICON
+                    if old != 0 {
+                        DestroyIcon(old);
+                    }
+                }
+            }
         }
     }
 
@@ -1452,8 +1600,13 @@ impl App {
             }
             self.update_columns();
             self.update_rows();
-            self.status(&format!("{} · Scanning · 0.0 s", self.reader_label()));
+            self.set_title(
+                Some(&self.job.borrow().as_ref().expect("scan job").root),
+                true,
+            );
+            self.scan_progress(0.0, false);
             self.update_actions();
+            self.layout();
             SetFocus(controls.scan);
         }
     }
@@ -1501,18 +1654,9 @@ impl App {
                     let elapsed = job.started.elapsed().as_secs_f64();
                     let tick = Some((elapsed * 10.0) as u64);
                     if job.last_tick.replace(tick) != tick {
-                        let phase = if job.cancel.load(Ordering::Relaxed) {
-                            "Stopping"
-                        } else {
-                            "Scanning"
-                        };
-                        unsafe {
-                            self.status(&format!(
-                                "{} · {phase} · {:.1} s",
-                                self.reader_label(),
-                                elapsed
-                            ))
-                        };
+                        let stopping = job.cancel.load(Ordering::Relaxed);
+                        drop(job);
+                        unsafe { self.scan_progress(elapsed, stopping) };
                     }
                     return;
                 }
@@ -1531,11 +1675,12 @@ impl App {
         unsafe {
             KillTimer(self.window.get(), TIMER);
 
-            let mut summary = format!("{} · scan {:.3} s", self.reader_label(), result.seconds);
+            let mut summary = format!("{} · {:.1} s", self.reader_label(), result.seconds);
             if result.packed_bytes != 0 && std::env::var_os("FILEHARBOR_REFRESH_METRICS").is_some()
             {
                 summary.push_str(&format!(" · packed {} bytes", result.packed_bytes));
             }
+            self.layout();
             let mut outcome = result.tree;
             if cancelled || outcome.is_err() {
                 if let Some(suspended) = job.suspended.take() {
@@ -1579,7 +1724,9 @@ impl App {
                 self.refresh_notice.set(job.previous_notice);
             }
             if cancelled {
-                self.status(&format!("{summary} · Stopped"));
+                let previous = self.view.borrow().tree.is_some();
+                self.set_title(previous.then_some(self.view.borrow().root.as_path()), false);
+                self.status(&format!("Stopped\t{summary}"));
                 self.update_actions();
                 SetFocus(controls.scan);
                 self.finish_benchmark(Err("Scan stopped"));
@@ -1592,6 +1739,7 @@ impl App {
                         .first()
                         .map_or((0, 0), |node| (node.files, node.folders));
                     let (errors, skipped) = (tree.errors, tree.skipped);
+                    let root = job.root.clone();
                     self.results.replace(None);
                     let (selected, top) = if let Some(suspended) = job.suspended.take() {
                         self.view
@@ -1607,7 +1755,26 @@ impl App {
                     self.update_rows();
                     self.select_row(selected);
                     self.restore_top_row(top);
-                    let status = format!("{summary} · {files} files · {folders} folders · {errors} errors · {skipped} skipped");
+                    let mut status = match volume_space(&root) {
+                        Some((free, total)) => format!(
+                            "Free {} of {} · ",
+                            format::short_size(free),
+                            format::short_size(total)
+                        ),
+                        None => String::new(),
+                    };
+                    status.push_str(&format!(
+                        "{} files · {} folders · {} excluded",
+                        format::count(files),
+                        format::count(folders),
+                        format::count(skipped as u64)
+                    ));
+                    if errors != 0 {
+                        status.push_str(&format!(" · {} errors", format::count(errors as u64)));
+                    }
+                    status.push('\t');
+                    status.push_str(&summary);
+                    self.set_title(Some(&root), false);
                     self.status(&status);
                     self.scan_status.replace(status);
                     self.update_actions();
@@ -1620,7 +1787,9 @@ impl App {
                 }
                 Err(error) => {
                     let error = crate::explain_scan_error(error);
-                    self.status(&format!("{summary} · {error}"));
+                    let previous = self.view.borrow().tree.is_some();
+                    self.set_title(previous.then_some(self.view.borrow().root.as_path()), false);
+                    self.status(&format!("{error}\t{summary}"));
                     self.update_actions();
                     SetFocus(controls.edit);
                     self.finish_benchmark(Err(&error));
@@ -1712,7 +1881,18 @@ impl App {
             for control in [controls.location, controls.edit] {
                 EnableWindow(control, i32::from(available));
             }
-            let can_search = available && self.view.borrow().tree.is_some();
+            let has_tree = self.view.borrow().tree.is_some();
+            let can_search = available && has_tree;
+            // The filters apply to a scanned tree, so the start screen hides them.
+            let custom = self.extension_choice.get() == Some(toolbar::ExtensionChoice::Custom);
+            for (control, shown) in [
+                (controls.extension_menu, has_tree),
+                (controls.extension, has_tree && custom),
+                (controls.filter, has_tree),
+                (controls.columns, has_tree),
+            ] {
+                ShowWindow(control, if shown { 8 } else { 0 });
+            }
             for control in [
                 controls.extension_menu,
                 controls.extension,
@@ -2365,33 +2545,35 @@ impl App {
     }
 }
 
+#[repr(C)]
+struct HeaderLayout {
+    area: *mut Rect,
+    position: *mut WindowPosition,
+}
+
+#[repr(C)]
+struct WindowPosition {
+    window: Handle,
+    after: Handle,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    flags: u32,
+}
+
 unsafe fn paint_header(app: &App, header: Handle, dc: Handle) {
     unsafe {
+        let colors = app.palette();
         let mut bounds: Rect = std::mem::zeroed();
         GetClientRect(header, &mut bounds);
-        let surface = if app.dark.get() {
-            app.surface
-        } else {
-            GetSysColorBrush(5)
-        };
-        let divider = if app.dark.get() {
-            app.style.divider
-        } else {
-            app.style.light_divider
-        };
-        FillRect(dc, &bounds, surface);
-        SetBkMode(dc, 1);
-        SetTextColor(
-            dc,
-            if app.dark.get() {
-                DARK_TEXT
-            } else {
-                LIGHT_TEXT
-            },
-        );
-        let font = SelectObject(dc, app.medium_font());
+        paint::fill(dc, &bounds, colors.header);
+        let font = SelectObject(dc, app.font());
         let list = GetParent(header);
-        for index in 0..6 {
+        let tree = app.results.borrow().is_none() && list == app.controls.get().list;
+        let sort = app.view.borrow().sort;
+        let count = send(header, 0x1200, 0, 0).max(0) as usize; // HDM_GETITEMCOUNT
+        for index in 0..count {
             let mut rect: Rect = std::mem::zeroed();
             if send(header, 0x1207, index, &mut rect as *mut Rect as isize) == 0
                 || rect.right - rect.left < app.px(4)
@@ -2412,28 +2594,48 @@ unsafe fn paint_header(app: &App, header: Handle, dc: Handle) {
                 LVM_FIRST + 95,
                 index,
                 &mut column as *mut ListColumn as isize,
-            ) != 0
+            ) == 0
             {
-                let edge = Rect {
-                    left: rect.right - app.px(1),
-                    top: rect.top + app.px(4),
-                    right: rect.right,
-                    bottom: rect.bottom - app.px(4),
-                };
-                FillRect(dc, &edge, divider);
-                rect.left += app.px(8);
-                rect.right -= app.px(8);
-                DrawTextW(
-                    dc,
-                    text.as_ptr(),
-                    -1,
-                    &mut rect,
-                    0x8024 | if index == 0 { 0 } else { 2 },
-                );
+                continue;
             }
+            paint::fill(
+                dc,
+                &Rect {
+                    left: rect.right - 1,
+                    ..rect
+                },
+                colors.header_line,
+            );
+            let length = text.iter().position(|&unit| unit == 0).unwrap_or(0);
+            let mut label = text[..length].to_vec();
+            let model = if tree { app.model_column(index) } else { None };
+            let sorted = model.is_some() && sort.map(|(column, _)| column) == model;
+            if sorted {
+                let arrow = if sort.is_some_and(|(_, descending)| descending) {
+                    " ↓"
+                } else {
+                    " ↑"
+                };
+                label.extend(arrow.encode_utf16());
+            }
+            let left_aligned = index == 0 || tree_table::left_aligned(model);
+            rect.left += if index == 0 { app.px(10) } else { app.px(6) };
+            rect.right -= app.px(6);
+            let color = if sorted {
+                colors.header_sorted
+            } else {
+                colors.header_text
+            };
+            paint::text(
+                dc,
+                &label,
+                &rect,
+                color,
+                0x8824 | if left_aligned { 0 } else { 2 },
+            );
         }
-        bounds.top = bounds.bottom - app.px(1);
-        FillRect(dc, &bounds, divider);
+        bounds.top = bounds.bottom - 1;
+        paint::fill(dc, &bounds, colors.header_line);
         SelectObject(dc, font);
     }
 }
@@ -2452,6 +2654,15 @@ unsafe extern "system" fn header_proc(
             RemoveWindowSubclass(window, header_proc, id);
         } else {
             match message {
+                // HDM_LAYOUT: the design uses a 26 px header.
+                0x1205 if lparam != 0 => {
+                    let result = DefSubclassProc(window, message, wparam, lparam);
+                    let layout = &*(lparam as *const HeaderLayout);
+                    let height = app.px(26);
+                    (*layout.position).height = height;
+                    (*layout.area).top = (*layout.position).y + height;
+                    return result;
+                }
                 0x0014 => return 1, // WM_ERASEBKGND
                 0x000f => {
                     let mut paint: Paint = std::mem::zeroed();
@@ -2506,15 +2717,14 @@ unsafe extern "system" fn window_proc(
                     app.dpi_changed();
                     return 0;
                 }
-                0x0014 if app.dark.get() => {
-                    let mut area = Rect {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    };
-                    GetClientRect(window, &mut area);
-                    return FillRect(wparam as Handle, &area, app.background) as isize;
+                0x0014 => return 1, // WM_ERASEBKGND: WM_PAINT covers every pixel.
+                0x000f => {
+                    let mut paint: Paint = std::mem::zeroed();
+                    let dc = BeginPaint(window, &mut paint);
+                    if dc != 0 {
+                        app.paint_window(dc);
+                        EndPaint(window, &paint);
+                    }
                 }
                 0x0024 => {
                     // MINMAXINFO stores the minimum track size as its fourth POINT.
@@ -2526,15 +2736,12 @@ unsafe extern "system" fn window_proc(
                     app.draw_button(&mut *(lparam as *mut DrawItem));
                     return 1;
                 }
-                0x0133 | 0x0138 if app.dark.get() => {
-                    let edit =
-                        lparam == app.controls.get().edit || lparam == app.controls.get().extension;
-                    SetTextColor(wparam as Handle, DARK_TEXT);
-                    SetBkColor(
-                        wparam as Handle,
-                        if edit { DARK_SURFACE } else { DARK_BACKGROUND },
-                    );
-                    return if edit { app.surface } else { app.background };
+                // WM_CTLCOLOREDIT, and WM_CTLCOLORSTATIC for a disabled edit.
+                0x0133 | 0x0138 => {
+                    let colors = app.palette();
+                    SetTextColor(wparam as Handle, colors.input_text);
+                    SetBkColor(wparam as Handle, colors.input);
+                    return app.input_brush.get();
                 }
                 WM_TIMER if wparam == TIMER => app.poll(),
                 WM_TIMER if wparam == SEARCH_TIMER => app.poll_search(),
@@ -2555,10 +2762,7 @@ unsafe extern "system" fn window_proc(
                     }
                     ID_LOCATION => app.location_menu(),
                     ID_SCAN if wparam >> 16 == 0 => app.scan_button(),
-                    ID_THEME => {
-                        app.dark.set(!app.dark.get());
-                        app.apply_theme();
-                    }
+                    ID_THEME => app.toggle_theme(),
                     ID_EXTENSION_MENU => app.extension_menu(),
                     ID_FILTER => app.find_extension(),
                     ID_IMAGES => app.search(SearchMode::Images),
@@ -2671,26 +2875,27 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             tree_selection: Cell::new(0),
             tree_top: Cell::new(0),
             dark: Cell::new(true),
-            background: CreateSolidBrush(DARK_BACKGROUND),
-            surface: CreateSolidBrush(DARK_SURFACE),
+            input_brush: Cell::new(CreateSolidBrush(theme::DARK.input)),
+            chrome: Cell::new(Chrome::default()),
             style,
             extension_choice: Cell::new(None),
             table: Default::default(),
             images_initialized: Cell::new(false),
             icons: RefCell::new(HashMap::new()),
             reader: crate::reader_name(&reader),
-            initial_path: root.unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+            elevated: crate::shell::current_process_elevated().unwrap_or(false),
+            initial_path: root,
             benchmark,
         });
         let window = CreateWindowExW(
             0,
             name.as_ptr(),
-            wide("FileHarbor · Rust MFT").as_ptr(),
+            wide("FileHarbor").as_ptr(),
             0x00cf0000 | WS_CLIPCHILDREN, // WS_OVERLAPPEDWINDOW
             i32::MIN,
             i32::MIN,
-            app.px(990),
-            app.px(620),
+            app.px(1180),
+            app.px(760),
             0,
             0,
             instance,

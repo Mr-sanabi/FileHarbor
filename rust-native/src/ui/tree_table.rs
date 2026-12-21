@@ -85,6 +85,11 @@ impl Drop for Table {
     }
 }
 
+/// Text columns of the tree: the name and the modification date.
+pub(super) fn left_aligned(model: Option<i32>) -> bool {
+    matches!(model, Some(0 | 6))
+}
+
 fn fraction(tree: &Tree, id: usize) -> Option<f64> {
     let node = &tree.nodes[id];
     let total = tree.nodes[node.parent().unwrap_or(id)].allocated?;
@@ -209,12 +214,11 @@ impl App {
         };
         let old = self.table.count.replace(count);
         self.table.tree_mode.set(tree);
-        let sort = self.view.borrow().sort;
         for i in (count..old).rev() {
             send(list, LVM_FIRST + 28, i, 0);
         }
         for i in 0..count {
-            let (mut title, width) = if tree {
+            let (title, width) = if tree {
                 let model = self.model_column(i).unwrap();
                 let (name, default) = TREE_COLUMNS[MODEL.iter().position(|&n| n == model).unwrap()];
                 let saved = self.table.widths.get()[model as usize];
@@ -225,11 +229,6 @@ impl App {
             } else {
                 (search[i].0.to_owned(), self.px(search[i].1))
             };
-            if let Some((model, descending)) = sort {
-                if tree && self.model_column(i) == Some(model) {
-                    title.push_str(if descending { " ▼" } else { " ▲" });
-                }
-            }
             let title = wide(&title);
             let column = ListColumn {
                 mask: 15,
@@ -397,13 +396,11 @@ impl App {
         area.bottom = bounds.bottom;
         let state = send(list, LVM_FIRST + 44, index, 3);
         let hover = draw.state & 0x40 != 0 || send(list, LVM_FIRST + 61, 0, 0) == index as isize;
-        let color = match (dark, state & 2 != 0, hover) {
-            (true, true, _) => 0x60432d,
-            (false, true, _) => 0xffe7cc,
-            (true, _, true) => 0x343434,
-            (false, _, true) => 0xf8f3ee,
-            (true, ..) => DARK_SURFACE,
-            _ => 0xffffff,
+        let colors = self.palette();
+        let color = match (state & 2 != 0, hover) {
+            (true, _) => colors.selected,
+            (_, true) => colors.row_hover,
+            _ => colors.window,
         };
         let saved = SaveDC(dc);
         fill(dc, &area, color);
@@ -418,7 +415,7 @@ impl App {
             fill(dc, &stripe, accent);
         }
         SetBkMode(dc, 1);
-        SetTextColor(dc, if dark { DARK_TEXT } else { LIGHT_TEXT });
+        SetTextColor(dc, colors.text);
         SelectObject(dc, self.font());
         let tree_mode = self.results.borrow().is_none();
         let mut x = -GetScrollPos(list, 0);
@@ -509,9 +506,6 @@ impl App {
             }
             let text = self.text(index, column as i32);
             if cell.left < cell.right {
-                if column != 0 && text.iter().any(|&unit| (48..=57).contains(&unit)) {
-                    self.select_numeric_font(dc, &text);
-                }
                 // A long result path loses its middle, so the file name stays visible.
                 let format = match column {
                     0 if tree_mode => 0x8824,

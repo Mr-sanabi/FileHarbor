@@ -1,11 +1,11 @@
 use super::{
     apply_system_theme, c_void, header_proc, scan, send, style, wide, App, CreateParams,
     CreateWindowExW, DefWindowProcW, DispatchMessageW, DisplayInfo, DrawItem, EnableWindow,
-    FillRect, GetClientRect, GetWindowLongPtrW, Handle, IsDialogMessageW, ListColumn, ListItem,
-    LoadCursorW, Message, MessageBoxW, MoveWindow, Notification, Rect, RedrawWindow,
-    RegisterClassW, SetFocus, SetWindowLongPtrW, SetWindowSubclass, ShowWindow, TranslateMessage,
-    WindowClass, GWLP_USERDATA, LVM_FIRST, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
-    WM_NCCREATE, WM_NOTIFY, WM_SETFONT, WM_SIZE, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    GetClientRect, GetWindowLongPtrW, Handle, IsDialogMessageW, ListColumn, ListItem, LoadCursorW,
+    Message, MessageBoxW, MoveWindow, Notification, Rect, RedrawWindow, RegisterClassW, SetFocus,
+    SetWindowLongPtrW, SetWindowSubclass, ShowWindow, TranslateMessage, WindowClass, GWLP_USERDATA,
+    LVM_FIRST, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_NCCREATE, WM_NOTIFY,
+    WM_SETFONT, WM_SIZE, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
 };
 use std::path::PathBuf;
 use std::ptr;
@@ -296,11 +296,12 @@ unsafe extern "system" fn window_proc(
             match message {
                 WM_CREATE => return if create_controls(window, app) { 0 } else { -1 },
                 WM_SIZE => arrange(window, app),
-                0x0014 if app.dark.get() => {
+                0x0014 => {
                     // WM_ERASEBKGND
                     let mut area: Rect = std::mem::zeroed();
                     GetClientRect(window, &mut area);
-                    return FillRect(wparam as Handle, &area, app.background) as isize;
+                    super::paint::fill(wparam as Handle, &area, app.palette().window);
+                    return 1;
                 }
                 0x002b if lparam != 0 => {
                     // WM_DRAWITEM

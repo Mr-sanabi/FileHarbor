@@ -158,6 +158,7 @@ impl App {
         }
     }
 
+    /// The settings button: theme and the action for the selected item.
     pub(super) unsafe fn more_menu(&self) {
         let menu = CreatePopupMenu();
         if menu == 0 {
@@ -179,17 +180,30 @@ impl App {
             1,
             wide("Show in Explorer").as_ptr(),
         );
+        AppendMenuW(menu, MENU_SEPARATOR, 0, ptr::null());
+        AppendMenuW(
+            menu,
+            0,
+            2,
+            wide(if self.dark.get() {
+                "Light theme"
+            } else {
+                "Dark theme"
+            })
+            .as_ptr(),
+        );
         let generation = self.scan_generation.get();
-        if self.show_popup(menu, self.controls.get().more) == 1
-            && can_reveal
-            && generation == self.scan_generation.get()
-        {
-            if let Some(index) = self
-                .selected()
-                .filter(|&index| Some(index) == selected && self.node_id(index) == node)
-            {
-                self.shell_action(index, None, true);
+        match self.show_popup(menu, self.controls.get().more) {
+            1 if can_reveal && generation == self.scan_generation.get() => {
+                if let Some(index) = self
+                    .selected()
+                    .filter(|&index| Some(index) == selected && self.node_id(index) == node)
+                {
+                    self.shell_action(index, None, true);
+                }
             }
+            2 => self.toggle_theme(),
+            _ => {}
         }
     }
 
@@ -226,7 +240,7 @@ impl App {
             None => {
                 let view = self.view.borrow();
                 if view.tree.is_some() && view.root == self.path() {
-                    "Refresh"
+                    "Rescan"
                 } else {
                     "Scan"
                 }
@@ -236,6 +250,8 @@ impl App {
         if window_text(scan) != label[..label.len() - 1] {
             SetWindowTextW(scan, label.as_ptr());
             InvalidateRect(scan, ptr::null(), 0);
+            // The button fits its label.
+            self.layout();
         }
         EnableWindow(
             scan,
@@ -243,72 +259,132 @@ impl App {
         );
     }
 
-    pub(super) fn toolbar(&self, width: i32, placements: &mut Vec<Placement>) -> i32 {
+    /// Places the toolbar and the tab bar and returns where the table starts.
+    pub(super) unsafe fn toolbar(&self, width: i32, placements: &mut Vec<Placement>) -> i32 {
         let c = self.controls.get();
-        let pad = self.px(12);
-        let gap = self.px(6);
-        let h = self.px(30);
+        let px = |dip| self.px(dip);
+        let (pad, gap, height) = (px(10), px(8), px(28));
+        let mut chrome = Chrome::default();
         let right = width - pad;
-        let mut place = |control, x, y, w| {
-            let inset = if control == c.edit || control == c.extension {
-                self.px(3)
-            } else {
-                0
-            };
-            placements.push((control, [x, y + inset, w, h - 2 * inset]));
+        let top = px(6);
+        let location = self.button_width(ID_LOCATION, "Open");
+        let scan_label = String::from_utf16_lossy(&window_text(c.scan));
+        let scan = self.button_width(ID_SCAN, &scan_label).max(px(52));
+        let more_x = right - height;
+        let scan_x = more_x - gap - scan;
+        let path_x = pad + location + gap;
+        placements.push((c.location, [pad, top, location, height]));
+        placements.push((c.scan, [scan_x, top, scan, height]));
+        placements.push((c.more, [more_x, top, height, height]));
+        chrome.path = Rect {
+            left: path_x,
+            top,
+            right: (scan_x - gap).max(path_x),
+            bottom: top + height,
         };
-        let location_width = self.px(158);
-        let scan_width = self.px(112);
-        let icon_width = self.px(34);
-        let more_x = right - icon_width;
-        let theme_x = more_x - icon_width - gap;
-        let scan_x = theme_x - self.px(12) - scan_width;
-        let path_x = pad + location_width + gap;
-        place(c.location, pad, pad, location_width);
-        place(c.edit, path_x, pad, (scan_x - gap - path_x).max(0));
-        place(c.scan, scan_x, pad, scan_width);
-        place(c.theme, theme_x, pad, icon_width);
-        place(c.more, more_x, pad, icon_width);
+        placements.push((c.edit, self.edit_area(&chrome.path)));
+        chrome.toolbar = px(40);
+        let mut y = chrome.toolbar;
+        if self.job.borrow().is_some() {
+            chrome.progress = Some(Rect {
+                left: 0,
+                top: y,
+                right: width,
+                bottom: y + px(3),
+            });
+            y += px(3);
+        }
 
-        let views = [
-            (c.back, 78),
-            (c.images, 95),
-            (c.duplicates, 119),
-            (c.changed, 176),
+        let tab = |id, label: &str| (id, self.button_width(id, label));
+        let mut views = vec![
+            tab(ID_BACK, "Files"),
+            tab(ID_IMAGES, "Images"),
+            tab(ID_DUPLICATES, "Duplicates"),
         ];
-        let views = &views[..if self.changed_count() == 0 { 3 } else { 4 }];
+        if self.changed_count() != 0 {
+            views.push(tab(
+                ID_CHANGED,
+                &String::from_utf16_lossy(&window_text(c.changed)),
+            ));
+        }
         let custom = self.extension_choice.get() == Some(ExtensionChoice::Custom);
-        let filters = [
-            (c.extension_menu, 106),
-            (c.extension, if custom { 108 } else { 0 }),
-            (c.filter, 78),
-            (c.columns, 102),
-        ];
-        let group_width = |group: &[(Handle, i32)]| {
-            group
-                .iter()
-                .filter(|&&(_, dip)| dip != 0)
-                .map(|&(_, dip)| self.px(dip) + gap)
-                .sum::<i32>()
-                - gap
-        };
-        let mut place_group = |group: &[(Handle, i32)], mut x, y| {
-            for &(control, dip) in group.iter().filter(|&&(_, dip)| dip != 0) {
-                let w = self.px(dip);
-                place(control, x, y, w);
-                x += w + gap;
-            }
-        };
-        let views_y = pad + h + self.px(10);
+        let has_tree = self.view.borrow().tree.is_some();
+        let mut filters = vec![tab(
+            ID_EXTENSION_MENU,
+            &String::from_utf16_lossy(&window_text(c.extension_menu)),
+        )];
+        if custom {
+            filters.push((ID_EXTENSION, px(108)));
+        }
+        filters.push(tab(ID_FILTER, "Find"));
+        filters.push(tab(ID_COLUMNS, "Columns ▾"));
+        let tab_gap = px(2);
+        let group_width =
+            |group: &[(usize, i32)]| group.iter().map(|&(_, w)| w + tab_gap).sum::<i32>() - tab_gap;
+        let row = px(34);
         let filters_x = right - group_width(&filters);
-        let filters_y = if filters_x >= pad + group_width(views) + self.px(16) {
-            views_y
-        } else {
-            views_y + h + gap
+        let wrap = filters_x < pad + group_width(&views) + px(16);
+        let mut x = pad;
+        for &(id, w) in &views {
+            placements.push((self.control_for(id), [x, y + px(4), w, px(26)]));
+            x += w + tab_gap;
+        }
+        let filters_y = if wrap { y + row } else { y };
+        let mut x = if wrap { pad } else { filters_x };
+        for &(id, w) in &filters {
+            let control = self.control_for(id);
+            if id == ID_EXTENSION {
+                let area = Rect {
+                    left: x,
+                    top: filters_y + px(4),
+                    right: x + w,
+                    bottom: filters_y + px(30),
+                };
+                placements.push((control, self.edit_area(&area)));
+                chrome.extension = Some(area);
+            } else {
+                // The filters apply to a scanned tree, so the start screen hides them.
+                let shown = if has_tree { w } else { 0 };
+                placements.push((control, [x, filters_y + px(4), shown, px(26)]));
+            }
+            x += w + tab_gap;
+        }
+        chrome.tabs = Rect {
+            left: 0,
+            top: y,
+            right: width,
+            bottom: y + if wrap { 2 * row } else { row },
         };
-        place_group(views, pad, views_y);
-        place_group(&filters, filters_x, filters_y);
-        filters_y + h + self.px(10)
+        chrome.content = chrome.tabs.bottom + 1;
+        self.chrome.set(chrome);
+        chrome.content
+    }
+
+    /// The edit control inside a drawn input box: padded and vertically centred.
+    fn edit_area(&self, area: &Rect) -> [i32; 4] {
+        let line = self.px(17);
+        let inset = self.px(9);
+        [
+            area.left + inset,
+            area.top + (area.bottom - area.top - line) / 2,
+            (area.right - area.left - 2 * inset).max(0),
+            line,
+        ]
+    }
+
+    pub(super) fn control_for(&self, id: usize) -> Handle {
+        let c = self.controls.get();
+        match id {
+            ID_BACK => c.back,
+            ID_IMAGES => c.images,
+            ID_DUPLICATES => c.duplicates,
+            ID_CHANGED => c.changed,
+            ID_EXTENSION_MENU => c.extension_menu,
+            ID_EXTENSION => c.extension,
+            ID_FILTER => c.filter,
+            ID_COLUMNS => c.columns,
+            _ => 0,
+        }
     }
 
     pub(super) fn active_action(&self, id: usize) -> bool {
