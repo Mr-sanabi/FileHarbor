@@ -11,7 +11,6 @@ const ID_COLUMNS: usize = 115;
 use crate::benchmark::Events;
 use crate::scan::{self, Reader, Tree};
 use crate::search::{self, Filter};
-use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -379,10 +378,24 @@ struct Chrome {
     status: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Row {
     node: usize,
     depth: usize,
     expanded: bool,
+    /// The `[Files - N]` row of a folder that has subfolders too: it groups the folder's files.
+    files: bool,
+}
+
+/// The files directly in a folder, as one `[Files - N]` row shows them.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Summary {
+    logical: u64,
+    allocated: u64,
+    partial: bool,
+    allocated_partial: bool,
+    files: u64,
+    newest: u32,
 }
 
 #[derive(Default)]
@@ -391,18 +404,22 @@ struct View {
     root: PathBuf,
     rows: Vec<Row>,
     sort: Option<(i32, bool)>,
+    /// The newest change in each subtree, in minutes since 1601; 0 when no time is known.
+    newest: Vec<u32>,
+    summaries: RefCell<HashMap<usize, Summary>>,
 }
 
 // Size on disk, descending. A new scan starts with this order.
 const LARGEST_FIRST: Option<(i32, bool)> = Some((2, true));
 
-type NodeKey = (u64, PathBuf);
+/// A row across scans: the file reference, whether it is a `[Files - N]` row, and the path.
+type NodeKey = (u64, bool, PathBuf);
 
 struct RefreshLayout {
     serial: u64,
     selected: Option<NodeKey>,
     top: Option<NodeKey>,
-    expanded: HashMap<u64, Vec<PathBuf>>,
+    expanded: HashMap<(u64, bool), Vec<PathBuf>>,
 }
 
 struct SuspendedView {
@@ -414,6 +431,28 @@ struct SuspendedView {
     top: usize,
 }
 
+/// Minutes since 1601 for a time in milliseconds since 1970; 0 for none.
+fn minutes(time: Option<i64>) -> u32 {
+    time.map_or(0, |time| {
+        ((time + 11_644_473_600_000).max(0) / 60_000).clamp(1, i64::from(u32::MAX)) as u32
+    })
+}
+
+/// The newest change in each subtree. A parent always comes before its children.
+fn newest_changes(tree: &Tree) -> Vec<u32> {
+    let mut newest: Vec<u32> = tree
+        .nodes
+        .iter()
+        .map(|node| minutes(node.modified()))
+        .collect();
+    for id in (1..tree.nodes.len()).rev() {
+        if let Some(parent) = tree.nodes[id].parent() {
+            newest[parent] = newest[parent].max(newest[id]);
+        }
+    }
+    newest
+}
+
 impl View {
     #[cfg(test)]
     fn refresh(&mut self, tree: Tree, selected: usize, top: usize) -> (usize, usize) {
@@ -421,25 +460,28 @@ impl View {
         self.apply_layout(tree, layout)
     }
 
+    fn set_tree(&mut self, tree: Arc<Tree>) {
+        self.newest = newest_changes(&tree);
+        self.summaries.get_mut().clear();
+        self.tree = Some(tree);
+    }
+
     fn capture_layout(&self, selected: usize, top: usize) -> Option<RefreshLayout> {
         let previous = self.tree.as_deref()?;
-        let key = |tree: &Tree, node: usize| {
+        let key = |tree: &Tree, row: &Row| {
             (
-                tree.nodes[node].reference,
-                scan::node_path(&self.root, &tree.nodes, node),
+                tree.nodes[row.node].reference,
+                row.files,
+                scan::node_path(&self.root, &tree.nodes, row.node),
             )
         };
-        let anchor = |index| {
-            self.rows
-                .get(index)
-                .map(|row: &Row| key(previous, row.node))
-        };
+        let anchor = |index| self.rows.get(index).map(|row| key(previous, row));
         let selected = anchor(selected);
         let top = anchor(top);
         let mut expanded = HashMap::<_, Vec<_>>::new();
         for row in self.rows.iter().filter(|row| row.expanded) {
-            let (reference, path) = key(previous, row.node);
-            expanded.entry(reference).or_default().push(path);
+            let (reference, files, path) = key(previous, row);
+            expanded.entry((reference, files)).or_default().push(path);
         }
         Some(RefreshLayout {
             serial: previous.serial,
@@ -461,25 +503,30 @@ impl View {
             return (0, 0);
         };
         let mut restored = (0, 0);
-        let root = &self.root;
-        Self::rebuild_rows(&tree, &mut self.rows, self.sort, |node, index| {
+        self.set_tree(Arc::new(tree));
+        let tree = Arc::clone(self.tree.as_ref().expect("tree"));
+        let root = self.root.clone();
+        self.rebuild_rows(|node, files, index| {
             let reference = tree.nodes[node].reference;
-            let matches_selected = selected.as_ref().is_some_and(|entry| entry.0 == reference);
-            let matches_top = top.as_ref().is_some_and(|entry| entry.0 == reference);
-            let candidates = expanded.get(&reference);
+            let same = |entry: &Option<NodeKey>| {
+                entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.0 == reference && entry.1 == files)
+            };
+            let (matches_selected, matches_top) = (same(&selected), same(&top));
+            let candidates = expanded.get(&(reference, files));
             if !matches_selected && !matches_top && candidates.is_none() {
                 return false;
             }
-            let path = scan::node_path(root, &tree.nodes, node);
-            if matches_selected && selected.as_ref().is_some_and(|entry| entry.1 == path) {
+            let path = scan::node_path(&root, &tree.nodes, node);
+            if matches_selected && selected.as_ref().is_some_and(|entry| entry.2 == path) {
                 restored.0 = index;
             }
-            if matches_top && top.as_ref().is_some_and(|entry| entry.1 == path) {
+            if matches_top && top.as_ref().is_some_and(|entry| entry.2 == path) {
                 restored.1 = index;
             }
             candidates.is_some_and(|paths| paths.contains(&path))
         });
-        self.tree = Some(Arc::new(tree));
         restored
     }
 
@@ -490,34 +537,158 @@ impl View {
                 node: 0,
                 depth: 0,
                 expanded: false,
+                files: false,
             });
         }
-        self.tree = Some(Arc::new(tree));
+        self.set_tree(Arc::new(tree));
         self.root = root;
         self.expand(0);
     }
 
+    /// The files directly in `folder`, summed once per tree.
+    fn files_summary(&self, tree: &Tree, folder: usize) -> Summary {
+        if let Some(summary) = self.summaries.borrow().get(&folder) {
+            return *summary;
+        }
+        let mut summary = Summary::default();
+        for &child in &tree.nodes[folder].children {
+            let node = &tree.nodes[child];
+            if node.directory {
+                continue;
+            }
+            summary.files += 1;
+            match node.logical {
+                Some(value) => summary.logical += value,
+                None => summary.partial = true,
+            }
+            match node.allocated {
+                Some(value) => summary.allocated += value,
+                None => summary.allocated_partial = true,
+            }
+            summary.partial |= node.partial;
+            summary.allocated_partial |= node.allocated_partial;
+            summary.newest = summary
+                .newest
+                .max(self.newest.get(child).copied().unwrap_or(0));
+        }
+        self.summaries.borrow_mut().insert(folder, summary);
+        summary
+    }
+
+    fn expandable(tree: &Tree, row: &Row) -> bool {
+        row.files || !tree.nodes[row.node].children.is_empty()
+    }
+
+    /// The rows under a row, in display order. A folder with both subfolders and files lists its
+    /// subfolders and one `[Files - N]` row; that row lists the files.
+    fn entries(&self, tree: &Tree, node: usize, files: bool) -> Vec<(usize, bool)> {
+        let children = &tree.nodes[node].children;
+        let is_folder = |child: &&usize| tree.nodes[**child].directory;
+        let mut entries: Vec<_> = if files {
+            children
+                .iter()
+                .filter(|child| !is_folder(child))
+                .map(|&child| (child, false))
+                .collect()
+        } else {
+            let folders = children.iter().filter(is_folder).count();
+            if folders > 0 && folders < children.len() {
+                children
+                    .iter()
+                    .filter(is_folder)
+                    .map(|&child| (child, false))
+                    .chain(std::iter::once((node, true)))
+                    .collect()
+            } else {
+                children.iter().map(|&child| (child, false)).collect()
+            }
+        };
+        self.order(tree, &mut entries);
+        entries
+    }
+
+    /// A sortable value of a row for a model column other than the name.
+    fn value(&self, tree: &Tree, (node, files): (usize, bool), column: i32) -> Option<u64> {
+        if files {
+            let summary = self.files_summary(tree, node);
+            return Some(match column {
+                1 => summary.logical,
+                2 | 3 => summary.allocated,
+                4 => summary.files,
+                6 => u64::from(summary.newest),
+                _ => 0,
+            });
+        }
+        let item = &tree.nodes[node];
+        match column {
+            1 => item.logical,
+            // The share of the parent follows the size on disk.
+            2 | 3 => item.allocated,
+            4 => Some(item.files),
+            5 => Some(item.folders),
+            6 => Some(u64::from(self.newest.get(node).copied().unwrap_or(0))),
+            _ => None,
+        }
+    }
+
+    fn order(&self, tree: &Tree, entries: &mut [(usize, bool)]) {
+        let Some((column, descending)) = self.sort else {
+            return;
+        };
+        let reverse = |order: std::cmp::Ordering| {
+            if descending {
+                order.reverse()
+            } else {
+                order
+            }
+        };
+        if column != 0 {
+            let mut keyed: Vec<_> = entries
+                .iter()
+                .map(|&entry| (self.value(tree, entry, column), entry))
+                .collect();
+            keyed.sort_unstable_by(|a, b| reverse(a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1)));
+            for (slot, (_, entry)) in entries.iter_mut().zip(keyed) {
+                *slot = entry;
+            }
+            return;
+        }
+        entries.sort_unstable_by(|&left, &right| {
+            // The `[Files - N]` row stays below the folders by name.
+            if left.1 != right.1 {
+                return left.1.cmp(&right.1);
+            }
+            let a = &tree.nodes[left.0].name;
+            let b = &tree.nodes[right.0].name;
+            let order = unsafe {
+                CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
+                    .cmp(&2)
+            };
+            reverse(order).then_with(|| left.cmp(&right))
+        });
+    }
+
     fn expand(&mut self, index: usize) -> bool {
-        let Some(row) = self.rows.get_mut(index) else {
+        let Some(tree) = self.tree.clone() else {
             return false;
         };
-        let Some(tree) = &self.tree else { return false };
-        let parent = row.node;
-        if row.expanded || tree.nodes[parent].children.is_empty() {
+        let Some(row) = self.rows.get(index).copied() else {
+            return false;
+        };
+        if row.expanded || !Self::expandable(&tree, &row) {
             return false;
         }
-        row.expanded = true;
+        let entries = self.entries(&tree, row.node, row.files);
+        self.rows[index].expanded = true;
         let depth = row.depth + 1;
         self.rows.splice(
             index + 1..index + 1,
-            ordered_children(tree, parent, self.sort)
-                .iter()
-                .copied()
-                .map(|node| Row {
-                    node,
-                    depth,
-                    expanded: false,
-                }),
+            entries.into_iter().map(|(node, files)| Row {
+                node,
+                depth,
+                expanded: false,
+                files,
+            }),
         );
         true
     }
@@ -540,66 +711,62 @@ impl View {
         sort: Option<(i32, bool)>,
         anchors: [usize; 2],
     ) -> [usize; 2] {
-        self.tree = Some(tree);
+        self.set_tree(tree);
         self.rows = rows;
         if self.sort == sort {
             return anchors;
         }
-        let nodes = anchors.map(|index| self.rows.get(index).map(|row| row.node));
+        let keys = anchors.map(|index| self.rows.get(index).map(|row| (row.node, row.files)));
         self.rebuild();
-        nodes.map(|node| {
+        keys.map(|key| {
             self.rows
                 .iter()
-                .position(|row| Some(row.node) == node)
+                .position(|row| Some((row.node, row.files)) == key)
                 .unwrap_or(0)
         })
     }
 
     fn rebuild(&mut self) {
-        let Some(tree) = self.tree.as_ref() else {
-            return;
-        };
-        if self.rows.is_empty() {
+        if self.tree.is_none() || self.rows.is_empty() {
             return;
         }
         let expanded: HashSet<_> = self
             .rows
             .iter()
             .filter(|row| row.expanded)
-            .map(|row| row.node)
+            .map(|row| (row.node, row.files))
             .collect();
-        Self::rebuild_rows(tree, &mut self.rows, self.sort, |node, _| {
-            expanded.contains(&node)
-        });
+        self.rebuild_rows(|node, files, _| expanded.contains(&(node, files)));
     }
 
-    fn rebuild_rows(
-        tree: &Tree,
-        rows: &mut Vec<Row>,
-        sort: Option<(i32, bool)>,
-        mut expanded: impl FnMut(usize, usize) -> bool,
-    ) {
-        rows.clear();
-        if tree.nodes.is_empty() {
+    fn rebuild_rows(&mut self, mut expanded: impl FnMut(usize, bool, usize) -> bool) {
+        let Some(tree) = self.tree.clone() else {
             return;
-        }
-        let mut pending = vec![(0, 0)];
-        while let Some((node, depth)) = pending.pop() {
-            let is_expanded = expanded(node, rows.len()) && !tree.nodes[node].children.is_empty();
-            rows.push(Row {
-                node,
-                depth,
-                expanded: is_expanded,
-            });
-            if is_expanded {
-                pending.extend(
-                    ordered_children(tree, node, sort)
-                        .iter()
-                        .rev()
-                        .map(|&child| (child, depth + 1)),
-                );
+        };
+        let mut rows = Vec::with_capacity(self.rows.len());
+        if !tree.nodes.is_empty() {
+            let mut pending = vec![(0, false, 0)];
+            while let Some((node, files, depth)) = pending.pop() {
+                let mut row = Row {
+                    node,
+                    depth,
+                    expanded: false,
+                    files,
+                };
+                // The callback sees every row: it also finds the anchors of a refresh.
+                row.expanded = expanded(node, files, rows.len()) && Self::expandable(&tree, &row);
+                rows.push(row);
+                if row.expanded {
+                    pending.extend(
+                        self.entries(&tree, node, files)
+                            .into_iter()
+                            .rev()
+                            .map(|(child, files)| (child, files, depth + 1)),
+                    );
+                }
             }
         }
+        self.rows = rows;
     }
 
     fn collapse(&mut self, index: usize) -> bool {
@@ -621,6 +788,29 @@ impl View {
         true
     }
 
+    /// The share of the parent's size on disk for a row; the root has all of it.
+    fn fraction(&self, row: &Row) -> Option<f64> {
+        let tree = self.tree.as_ref()?;
+        let node = &tree.nodes[row.node];
+        let (bytes, parent) = if row.files {
+            (Some(self.files_summary(tree, row.node).allocated), row.node)
+        } else {
+            (node.allocated, node.parent().unwrap_or(row.node))
+        };
+        let total = tree.nodes[parent].allocated?;
+        let bytes = bytes?;
+        Some(if total == 0 {
+            // An empty root still holds all of itself.
+            if parent == row.node && !row.files {
+                1.
+            } else {
+                0.
+            }
+        } else {
+            bytes as f64 / total as f64
+        })
+    }
+
     fn text(&self, index: usize, column: i32) -> Vec<u16> {
         let Some(row) = self.rows.get(index) else {
             return Vec::new();
@@ -629,55 +819,60 @@ impl View {
             return Vec::new();
         };
         let node = &tree.nodes[row.node];
+        let summary = row.files.then(|| self.files_summary(tree, row.node));
+        let counted = |value: u64, partial: bool| {
+            format!(
+                "{}{}",
+                if partial { "≥ " } else { "" },
+                format::count(value)
+            )
+        };
         match column {
             0 => {
+                if let Some(summary) = summary {
+                    return format!("[Files - {}]", format::count(summary.files))
+                        .encode_utf16()
+                        .collect();
+                }
                 let mut label = node.name.to_vec();
                 if node.hardlink_alias {
                     label.extend(" (hard link)".encode_utf16());
                 }
                 return label;
             }
-            1 => tree_table::bytes(node.logical, node.partial),
-            2 => tree_table::bytes(node.allocated, node.allocated_partial),
-            3 => tree_table::share(tree, row.node),
-            4 => size_text(Some(node.files), node.partial),
-            5 => size_text(Some(node.folders), node.partial),
+            1 => match summary {
+                Some(s) => tree_table::bytes(Some(s.logical), s.partial),
+                None => tree_table::bytes(node.logical, node.partial),
+            },
+            2 => match summary {
+                Some(s) => tree_table::bytes(Some(s.allocated), s.allocated_partial),
+                None => tree_table::bytes(node.allocated, node.allocated_partial),
+            },
+            3 => self
+                .fraction(row)
+                .map_or_else(|| "—".into(), format::percent),
+            4 => match summary {
+                Some(s) => counted(s.files, s.partial),
+                None if node.directory => counted(node.files, node.partial),
+                None => String::new(),
+            },
+            5 => match summary {
+                Some(_) => "0".into(),
+                None if node.directory => counted(node.folders, node.partial),
+                None => String::new(),
+            },
+            6 => {
+                let time = match summary {
+                    Some(s) => s.newest,
+                    None => self.newest.get(row.node).copied().unwrap_or(0),
+                };
+                tree_table::local_date(time).unwrap_or_default()
+            }
             _ => String::new(),
         }
         .encode_utf16()
         .collect()
     }
-}
-
-fn ordered_children(tree: &Tree, parent: usize, sort: Option<(i32, bool)>) -> Cow<'_, [usize]> {
-    let original = &tree.nodes[parent].children;
-    let Some((column, descending)) = sort else {
-        return Cow::Borrowed(original);
-    };
-    let mut children = original.clone();
-    children.sort_unstable_by(|&left, &right| {
-        let a = &tree.nodes[left];
-        let b = &tree.nodes[right];
-        let order = match column {
-            1 => a.logical.cmp(&b.logical),
-            // The share of the parent follows the size on disk.
-            2 | 3 => a.allocated.cmp(&b.allocated),
-            4 => a.files.cmp(&b.files),
-            5 => a.folders.cmp(&b.folders),
-            _ => unsafe {
-                CompareStringOrdinal(
-                    a.name.as_ptr(),
-                    a.name.len() as i32,
-                    b.name.as_ptr(),
-                    b.name.len() as i32,
-                    1,
-                )
-                .cmp(&2)
-            },
-        };
-        (if descending { order.reverse() } else { order }).then_with(|| left.cmp(&right))
-    });
-    Cow::Owned(children)
 }
 
 #[cfg(test)]
@@ -720,13 +915,15 @@ mod refresh_tests {
         view.show(tree(false), PathBuf::from(r"D:\fixture"));
         view.sort(0);
         assert!(view.expand(1));
-        assert_eq!(view.refresh(tree(true), 2, 1), (3, 2));
+        // The new file joins a `[Files - 1]` row below the folder.
+        assert_eq!(view.refresh(tree(true), 2, 1), (2, 1));
         assert_eq!(view.sort, Some((0, false)));
-        assert!(view.rows[2].expanded);
+        assert!(view.rows[1].expanded);
         assert_eq!(
-            view.tree.as_ref().unwrap().nodes[view.rows[3].node].reference,
+            view.tree.as_ref().unwrap().nodes[view.rows[2].node].reference,
             30
         );
+        assert!(view.rows[3].files);
     }
 
     #[test]
@@ -741,16 +938,33 @@ mod refresh_tests {
             tree.nodes[node].logical = logical;
             tree.nodes[node].allocated = allocated;
         }
-        let shares = [0, 1, 2, 3].map(|node| tree_table::share(&tree, node));
-        assert_eq!(shares, ["100.0%", "25.0%", "75.0%", "—"]);
-        assert_eq!(*ordered_children(&tree, 0, Some((3, true))), [2, 1]);
-        assert_eq!(*ordered_children(&tree, 0, Some((1, true))), [1, 2]);
+        let mut view = View {
+            sort: Some((3, true)),
+            ..View::default()
+        };
+        view.show(tree, PathBuf::from(r"D:\fixture"));
+        assert!(view.expand(1));
+        let shares: Vec<_> = (0..4)
+            .map(|index| String::from_utf16(&view.text(index, 3)).unwrap())
+            .collect();
+        assert_eq!(shares, ["100.0 %", "75.0 %", "—", "25.0 %"]);
+        let name = |view: &View, index| String::from_utf16(&view.text(index, 0)).unwrap();
+        // The root mixes a file and a folder, so its file is grouped; `branch` has files only.
+        assert_eq!(name(&view, 3), "[Files - 1]");
+        assert_eq!(name(&view, 2), "report.txt");
+        assert!(view.rows[3].files && !view.rows[2].files);
+        let tree = view.tree.clone().unwrap();
+        assert_eq!(view.entries(&tree, 0, false), [(2, false), (0, true)]);
+        view.sort = Some((1, true));
+        assert_eq!(view.entries(&tree, 0, false), [(0, true), (2, false)]);
     }
 
     #[test]
     fn stopped_refresh_applies_a_sort_order_chosen_meanwhile() {
+        let mut folders = tree(true);
+        folders.nodes[1].directory = true;
         let mut view = View::default();
-        view.show(tree(true), PathBuf::from(r"D:\fixture"));
+        view.show(folders, PathBuf::from(r"D:\fixture"));
         view.sort(0);
         assert!(view.expand(2));
         let nodes = |view: &View| view.rows.iter().map(|row| row.node).collect::<Vec<_>>();
@@ -1655,7 +1869,6 @@ impl App {
                     let tick = Some((elapsed * 10.0) as u64);
                     if job.last_tick.replace(tick) != tick {
                         let stopping = job.cancel.load(Ordering::Relaxed);
-                        drop(job);
                         unsafe { self.scan_progress(elapsed, stopping) };
                     }
                     return;
@@ -1821,7 +2034,13 @@ impl App {
         if let Some(results) = self.results.borrow().as_ref() {
             return results.row(index).map(|row| row.0);
         }
-        self.view.borrow().rows.get(index).map(|row| row.node)
+        // A `[Files - N]` row is no item of its own: shell actions don't apply to it.
+        self.view
+            .borrow()
+            .rows
+            .get(index)
+            .filter(|row| !row.files)
+            .map(|row| row.node)
     }
 
     fn text(&self, index: usize, column: i32) -> Vec<u16> {
@@ -2510,7 +2729,7 @@ impl App {
                 }
                 -108 => {
                     let clicked = &*(data as *const ListActivate);
-                    if (0..=5).contains(&clicked.subitem) && self.results.borrow().is_none() {
+                    if (0..=6).contains(&clicked.subitem) && self.results.borrow().is_none() {
                         let selected_id = self.selected().and_then(|index| self.node_id(index));
                         let Some(model) = self.model_column(clicked.subitem as usize) else {
                             return;
@@ -2618,7 +2837,11 @@ unsafe fn paint_header(app: &App, header: Handle, dc: Handle) {
                 };
                 label.extend(arrow.encode_utf16());
             }
-            let left_aligned = index == 0 || tree_table::left_aligned(model);
+            let align = if index == 0 {
+                0
+            } else {
+                tree_table::alignment(model)
+            };
             rect.left += if index == 0 { app.px(10) } else { app.px(6) };
             rect.right -= app.px(6);
             let color = if sorted {
@@ -2626,13 +2849,7 @@ unsafe fn paint_header(app: &App, header: Handle, dc: Handle) {
             } else {
                 colors.header_text
             };
-            paint::text(
-                dc,
-                &label,
-                &rect,
-                color,
-                0x8824 | if left_aligned { 0 } else { 2 },
-            );
+            paint::text(dc, &label, &rect, color, 0x8824 | align);
         }
         bounds.top = bounds.bottom - 1;
         paint::fill(dc, &bounds, colors.header_line);

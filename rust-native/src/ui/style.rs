@@ -349,7 +349,8 @@ impl App {
                     (fill, fill, colors.banner_close)
                 }
             };
-            if disabled {
+            // The active tab is disabled, as it has nothing to switch to, but reads as current.
+            if disabled && !active {
                 ink = colors.disabled;
             }
             let area = Rect { ..item.area };
