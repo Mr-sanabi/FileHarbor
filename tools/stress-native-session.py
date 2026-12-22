@@ -151,9 +151,10 @@ def main(executable, rounds):
             return enabled(scan) and text(scan) in ("Scan", "Refresh", "Rescan")
 
         def run_scan(root, cancel=False):
-            assert scan_ready(), text(status)
             buffer = C.create_unicode_buffer(root)
             message(path, 0xC, 0, C.addressof(buffer))
+            # An empty path keeps the button disabled.
+            wait(scan_ready, f"scan button enabled for {root}", 8)
             started = monotonic()
             checked(post(window, 0x111, 102, scan))
             wait(lambda: enabled(scan) and text(scan) == "Stop", f"scan started for {root}", 8)
