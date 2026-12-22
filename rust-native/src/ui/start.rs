@@ -8,16 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 unsafe extern "system" {
     fn GetLogicalDrives() -> u32;
     fn GetDriveTypeW(root: *const u16) -> u32;
-    fn GetVolumeInformationW(
-        root: *const u16,
-        name: *mut u16,
-        name_size: u32,
-        serial: *mut u32,
-        component: *mut u32,
-        flags: *mut u32,
-        file_system: *mut u16,
-        file_system_size: u32,
-    ) -> i32;
     fn GetDiskFreeSpaceExW(
         root: *const u16,
         available: *mut u64,
@@ -65,6 +55,7 @@ pub(super) struct Drive {
     root: PathBuf,
     name: String,
     kind: String,
+    unsupported: bool,
     used: u64,
     total: u64,
     free: u64,
@@ -254,26 +245,11 @@ fn drives() -> Vec<Drive> {
             {
                 continue;
             }
-            let mut label = [0u16; 261];
-            let mut file_system = [0u16; 261];
-            let known = GetVolumeInformationW(
-                root_wide.as_ptr(),
-                label.as_mut_ptr(),
-                label.len() as u32,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                file_system.as_mut_ptr(),
-                file_system.len() as u32,
-            ) != 0;
-            let text = |value: &[u16]| {
-                let end = value
-                    .iter()
-                    .position(|&unit| unit == 0)
-                    .unwrap_or(value.len());
-                String::from_utf16_lossy(&value[..end])
-            };
-            let label = if known { text(&label) } else { String::new() };
+            let info = super::compatibility::volume_info(&root_wide).ok();
+            let unsupported = info.as_ref().is_some_and(|info| info.unsupported());
+            let label = info
+                .as_ref()
+                .map_or_else(String::new, |info| info.label.clone());
             let label = if !label.is_empty() {
                 label
             } else if kind == 2 {
@@ -281,13 +257,13 @@ fn drives() -> Vec<Drive> {
             } else {
                 "Local disk".into()
             };
-            let file_system = if known {
-                text(&file_system)
+            let file_system = info.as_ref().map_or("", |info| info.file_system.as_str());
+            let detail = if unsupported {
+                Some("NTFS only")
             } else {
-                String::new()
+                media(letter).or((kind == 2).then_some("Removable"))
             };
-            let medium = media(letter).or((kind == 2).then_some("Removable"));
-            let kind = [Some(file_system.as_str()), medium]
+            let kind = [Some(file_system), detail]
                 .into_iter()
                 .flatten()
                 .filter(|part| !part.is_empty())
@@ -297,6 +273,7 @@ fn drives() -> Vec<Drive> {
                 root: PathBuf::from(root),
                 name: format!("{label} ({letter}:)"),
                 kind,
+                unsupported,
                 used: total - free.min(total),
                 total,
                 free,
@@ -640,7 +617,11 @@ impl App {
                         top: row.top + px(10),
                         bottom: row.top + px(28),
                     },
-                    colors.text,
+                    if drive.unsupported {
+                        colors.secondary
+                    } else {
+                        colors.text
+                    },
                     0x8824,
                 );
             });
@@ -707,18 +688,20 @@ impl App {
                         0x0826,
                     );
                 }
-                let link = wide("Scan ›");
-                paint::text(
-                    dc,
-                    &link[..link.len() - 1],
-                    &Rect {
-                        left: row.right - px(14 + 70),
-                        right: row.right - px(14),
-                        ..*row
-                    },
-                    colors.link,
-                    0x0826,
-                );
+                if !drive.unsupported {
+                    let link = wide("Scan ›");
+                    paint::text(
+                        dc,
+                        &link[..link.len() - 1],
+                        &Rect {
+                            left: row.right - px(14 + 70),
+                            right: row.right - px(14),
+                            ..*row
+                        },
+                        colors.link,
+                        0x0826,
+                    );
+                }
             });
         }
     }
@@ -737,6 +720,13 @@ impl App {
             .drives
             .iter()
             .position(inside)
+            .filter(|&index| {
+                self.start
+                    .drives
+                    .borrow()
+                    .get(index)
+                    .is_some_and(|drive| !drive.unsupported)
+            })
             .map(Hit::Drive)
             .or_else(|| layout.recent.iter().position(inside).map(Hit::Recent))
     }

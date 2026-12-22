@@ -148,7 +148,7 @@ def main(executable, rounds):
                                   status=text(status), **entry)), flush=True)
 
         def scan_ready():
-            return enabled(scan) and text(scan) in ("Scan", "Refresh")
+            return enabled(scan) and text(scan) in ("Scan", "Refresh", "Rescan")
 
         def run_scan(root, cancel=False):
             assert scan_ready(), text(status)

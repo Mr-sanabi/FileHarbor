@@ -1,4 +1,5 @@
 mod changed;
+mod compatibility;
 mod format;
 mod packed;
 mod paint;
@@ -1695,10 +1696,9 @@ impl App {
                     return;
                 }
             }
-            let root = match scan::normalize_root(&root) {
+            let root = match compatibility::scan_location(&root) {
                 Ok(root) => root,
                 Err(error) => {
-                    let error = crate::explain_scan_error(error);
                     self.status(&error);
                     self.finish_benchmark(Err(&error));
                     return;
@@ -1712,9 +1712,8 @@ impl App {
                         return;
                     }
                     Err(error) => {
-                        self.status(&format!(
-                            "Could not check administrator permissions: {error}"
-                        ));
+                        eprintln!("Could not check administrator permissions: {error}");
+                        self.status("Could not check administrator permissions. Restart FileHarbor and try again.");
                         return;
                     }
                 }
@@ -1723,7 +1722,7 @@ impl App {
             let worker_cancel = Arc::clone(&cancel);
             let (send_result, result) = mpsc::channel();
             if SetTimer(self.window.get(), TIMER, 30, 0) == 0 {
-                self.status("Could not start the scan timer.");
+                self.status("The scan could not start. Restart FileHarbor and try again.");
                 self.finish_benchmark(Err("Could not start the scan timer."));
                 return;
             }
@@ -1806,7 +1805,8 @@ impl App {
                 });
             if let Err(error) = worker {
                 KillTimer(self.window.get(), TIMER);
-                self.status(&format!("Could not start the scan: {error}"));
+                eprintln!("Could not start the scan: {error}");
+                self.status("The scan could not start. Close other apps and try again.");
                 self.finish_benchmark(Err(&error.to_string()));
                 return;
             }
@@ -1871,7 +1871,10 @@ impl App {
                 Ok(false) => {
                     self.status("Scan cancelled. Administrator permissions were not granted.")
                 }
-                Err(error) => self.status(&format!("Could not restart as administrator: {error}")),
+                Err(error) => {
+                    eprintln!("Could not restart as administrator: {error}");
+                    self.status("Could not restart with administrator rights. Open FileHarbor as administrator and try again.");
+                }
             }
         }
     }
@@ -2035,10 +2038,11 @@ impl App {
                     }
                 }
                 Err(error) => {
-                    let error = crate::explain_scan_error(error);
+                    let message = compatibility::scan_error_message(&error);
+                    eprintln!("{error}");
                     let previous = self.view.borrow().tree.is_some();
                     self.set_title(previous.then_some(self.view.borrow().root.as_path()), false);
-                    self.status(&format!("{error}\t{summary}"));
+                    self.status(&format!("{message}\t{summary}"));
                     self.update_actions();
                     SetFocus(controls.edit);
                     self.finish_benchmark(Err(&error));
