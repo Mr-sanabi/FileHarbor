@@ -4,7 +4,7 @@ param(
     [ValidateSet('C', 'D')][string[]]$Drive = @('C', 'D'),
     [ValidateRange(1, 100)][int]$Rounds = 5,
     [ValidateRange(1, 3600)][int]$TimeoutSeconds = 300,
-    [string]$Executable = (Join-Path $PSScriptRoot '..\rust-native\target\release\fileharbor-native-rust.exe'),
+    [string]$Executable = (Join-Path $PSScriptRoot '..\rust-native\target\release\FileHarbor.exe'),
     [string]$BaselineExecutable,
     [string]$Output = (Join-Path $PSScriptRoot ('..\.cache\native-benchmarks\' + (Get-Date -Format yyyyMMdd-HHmmss-fff)))
 )

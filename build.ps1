@@ -19,4 +19,4 @@ try {
     Pop-Location
 }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Write-Output (Join-Path $target 'release\fileharbor-native-rust.exe')
+Write-Output (Join-Path $target 'release\FileHarbor.exe')

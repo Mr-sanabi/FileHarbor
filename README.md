@@ -21,7 +21,7 @@ administrator and scan the selected location. Windows may ask you to confirm
 the restart. The scanner opens the NTFS volume for read-only access.
 
 ```powershell
-.\rust-native\target\release\fileharbor-native-rust.exe
+.\rust-native\target\release\FileHarbor.exe
 ```
 
 Open **Select location** and choose a local NTFS drive under **Drives** or
@@ -30,7 +30,7 @@ The folder picker runs with ordinary Explorer permissions.
 To start immediately at a known path:
 
 ```powershell
-.\rust-native\target\release\fileharbor-native-rust.exe --mft-reader ioctl --scan-root D:\
+.\rust-native\target\release\FileHarbor.exe --mft-reader ioctl --scan-root D:\
 ```
 
 IOCTL is the default MFT reader. `--mft-reader raw` selects raw extent
@@ -64,7 +64,7 @@ cargo fmt --check
 
 Run Cargo inside `rust-native`. Its `.cargo/config.toml` selects the linker
 that keeps Windows from loading DLLs out of the folder of the executable, and
-a release build elsewhere stops with an error.
+a build elsewhere stops with an error.
 
 For live release benchmarks, use an elevated PowerShell:
 
@@ -81,7 +81,7 @@ To measure repeated scans in one FileHarbor window, run this from an elevated
 PowerShell with Python 3 installed:
 
 ```powershell
-python .\tools\stress-native-session.py .\rust-native\target\release\fileharbor-native-rust.exe --rounds 8
+python .\tools\stress-native-session.py .\rust-native\target\release\FileHarbor.exe --rounds 8
 ```
 
 Each round scans C:, cancels a scan of D:, and scans D: again. The runner
