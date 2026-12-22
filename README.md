@@ -5,16 +5,30 @@ Master File Table (MFT) to show where disk space is used, then lets you
 inspect a folder tree, filter files, find duplicates and act on selected
 items through Windows Explorer.
 
-## Demo
+**[Download FileHarbor 1.0.0 for Windows x64](https://github.com/Mr-sanabi/FileHarbor/releases/download/v1.0.0/FileHarbor-1.0.0-windows-x64.zip)**
+· [Release page and SHA-256](https://github.com/Mr-sanabi/FileHarbor/releases/tag/v1.0.0)
 
-*Demo placeholder. Add a screenshot or video of a scan, the file tree, and duplicate results here.*
+![Scanning a folder, expanding the tree and finding duplicates in FileHarbor](docs/demo.gif)
+
+## Requirements
+
+- 64-bit Windows 10 or 11 and a local NTFS drive.
+- Administrator rights. FileHarbor reads the file table of the drive, which
+  Windows allows only to administrators, and offers to restart as
+  administrator when a scan needs it.
+- `FileHarbor.exe` has no digital signature, so Windows may warn about an
+  unknown publisher. Compare the SHA-256 of the archive with the one on the
+  release page before you run it:
+
+  ```powershell
+  Get-FileHash .\FileHarbor-1.0.0-windows-x64.zip
+  ```
 
 ## Install and run
 
-- **System requirements:** 64-bit Windows 10 or 11 and a local NTFS volume.
-- **Portable archive:** once the release is published, extract the ZIP into
-  any folder and run `FileHarbor.exe`. There is nothing to install. See the
-  draft [v1.0.0 release notes](RELEASE_NOTES.md).
+- **Portable archive:** extract the ZIP into any folder and run
+  `FileHarbor.exe`. There is nothing to install. See the
+  [v1.0.0 release notes](RELEASE_NOTES.md).
 - **Build from source:** install Rust 1.85 or newer. Releases are built with
   `x86_64-pc-windows-gnu`, which needs nothing else: it links with the LLD in
   the toolchain. The MSVC toolchain also needs the Visual Studio C++ Build

@@ -1,6 +1,9 @@
 # FileHarbor v1.0.0
 
-Draft release notes. The release has not been published.
+FileHarbor shows what takes up space on an NTFS drive.
+
+Download `FileHarbor-1.0.0-windows-x64.zip`, extract it into any folder and
+run `FileHarbor.exe`. There is nothing to install.
 
 ## What is included
 
@@ -16,12 +19,13 @@ Draft release notes. The release has not been published.
 - Light and dark themes, keyboard shortcuts and display scaling.
 - A portable archive with nothing to install. `FileHarbor.exe` loads system
   libraries only from the Windows system folder.
-- Open source under the [MIT License](LICENSE). Third-party licenses are in
-  [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+- Open source under the [MIT License](https://github.com/Mr-sanabi/FileHarbor/blob/v1.0.0/LICENSE). Third-party licenses are in
+  [THIRD-PARTY-NOTICES.txt](https://github.com/Mr-sanabi/FileHarbor/blob/v1.0.0/THIRD-PARTY-NOTICES.txt).
 
-## Compatibility and permissions
+## Requirements and permissions
 
-FileHarbor reads NTFS volumes with administrator rights. It can ask Windows to
+FileHarbor needs 64-bit Windows 10 or 11 and a local NTFS drive. It reads NTFS
+volumes with administrator rights. It can ask Windows to
 restart with elevation when a scan is requested. The folder picker and native
 Shell commands run with ordinary Explorer permissions. The scanner itself
 opens the volume read-only.
@@ -41,6 +45,4 @@ drive, or path to a file is reported before starting the scan.
 - Large trees can use substantial memory. The previous tree is temporarily
   hidden during Rescan.
 
-See the [README](README.md) for user instructions, source build requirements
-and validation history. Add release download links and demo media when the
-release is ready.
+See the [README](https://github.com/Mr-sanabi/FileHarbor#readme) for instructions and building from source.
