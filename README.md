@@ -1,57 +1,76 @@
 # FileHarbor
 
-FileHarbor is a native Windows disk-space analyzer written in Rust. It reads
-the NTFS Master File Table (MFT) and displays a tree with logical and allocated
-sizes, file and folder counts, and each directory's share of its parent.
+FileHarbor is a native Windows disk-space analyzer. It reads the NTFS
+Master File Table (MFT) to show where disk space is used, then lets you
+inspect a folder tree, filter files, find duplicates and act on selected
+items through Windows Explorer.
 
-## Build and run
+## Demo
 
-Use 64-bit Windows 10 or 11, Rust 1.85 or newer, and a Windows linker for your
-Rust toolchain. The MSVC toolchain uses the Visual Studio C++ Build Tools and
-Windows SDK. Run from the repository root:
+*Demo placeholder. Add a screenshot or video of a scan, the file tree, and duplicate results here.*
 
-```powershell
-.\build.ps1
-```
+## Install and run
 
-Launch FileHarbor from PowerShell. If the application is running with ordinary
-permissions when you choose **Scan / Refresh**, it offers to restart as
-administrator and scan the selected location. Windows may ask you to confirm
-the restart. The scanner opens the NTFS volume for read-only access.
+- **System requirements:** 64-bit Windows 10 or 11 and a local NTFS volume.
+- **Portable executable:** once a release executable is available, save it
+  in a folder you can access and run it. The draft [v1.0.0 release notes](RELEASE_NOTES.md)
+  describe the planned release. A source build is available today.
+- **Build from source:** install Rust 1.85 or newer, a Windows linker, and
+  the Windows SDK. For the MSVC Rust toolchain, install the Visual Studio
+  C++ Build Tools. Run from the repository root:
 
-```powershell
-.\rust-native\target\release\fileharbor-native-rust.exe
-```
+  ```powershell
+  .\build.ps1
+  .\rust-native\target\release\fileharbor-native-rust.exe
+  ```
 
-Open **Select location** and choose a local NTFS drive under **Drives** or
-choose a folder under **Directory**, then click **Scan** or **Refresh**.
-The folder picker runs with ordinary Explorer permissions.
-To start immediately at a known path:
+## Use FileHarbor
+
+1. Pick a drive or choose a folder on the start screen. You can also use
+   **Open** and the path field, then select **Scan**. Recent scans on the
+   start screen give you quick access to folders you already scanned.
+2. Expand rows or browse with the arrow keys. Click a heading to sort and
+   use **Columns** to change the visible metrics. **Size** is logical file
+   size, and **Allocated** is the reported space on disk. A **≥** marks a
+   partial size.
+3. Use **Extension** and **Find** for a preset or custom suffix, **Images**
+   for image formats, or **Duplicates** to search the selected subtree.
+   Extension and image filters cover the selected folder's immediate
+   files. Duplicate detection uses size and file content. Hard-link paths
+   for one physical file count as one copy.
+4. Right-click a row or press **Shift+F10** for the native Windows context
+   menu. It includes rename and delete where Windows allows them. **Settings**
+   also contains **Show in Explorer** and the theme switch.
+5. **Rescan** refreshes the current location. **Stop** cancels a scan or
+   search. During Rescan, the previous tree is packed in memory and the
+   table is temporarily empty. Cancelling restores that tree. A successful
+   Rescan restores the saved layout for surviving rows.
+
+## Administrator permissions and limitations
+
+- Scanning requires administrator rights to open the NTFS volume. If
+  FileHarbor is running with ordinary permissions, it offers to restart
+  with elevation when a scan is requested. Windows may show a UAC prompt.
+  The scanner opens the volume read-only. The folder picker and Shell
+  actions run with the ordinary Explorer token.
+- FAT, exFAT, ReFS, network shares, and optical disks are unsupported.
+  Recognized unsupported local volumes are labeled and disabled.
+- An active volume can change during scanning. Some paths cannot be
+  traversed or verified. Check the status line and partial-size markers
+  before relying on totals. WOF files are listed for size reporting and
+  are skipped by duplicate detection and Shell actions.
+- Large scans can use substantial RAM. The measured same-root Rescan
+  peak on one live C: volume was about 674 MB. That measurement is
+  specific to the tested volume and workload.
+- Recently scanned paths are stored locally under
+  `%LOCALAPPDATA%\FileHarbor\recent.txt`.
+
+For command-line diagnostics, IOCTL is the default reader.
+`--mft-reader raw` selects raw extent reading on compatible NTFS volumes.
 
 ```powershell
 .\rust-native\target\release\fileharbor-native-rust.exe --mft-reader ioctl --scan-root D:\
 ```
-
-IOCTL is the default MFT reader. `--mft-reader raw` selects raw extent
-reading where the volume supports it. Reader errors appear in the status
-line. **Stop** cancels the current operation, and the elapsed timer freezes
-when the operation ends.
-
-## Explore results
-
-- Click a column header to sort. Use the expansion control or the arrow
-  keys to browse a branch. A **≥** marks a partial size.
-- Select a directory to filter its immediate children by extension or
-  choose **Images**. **Duplicates** searches its subtree using file size and
-  SHA-256. Files above 64 KiB are first compared by their first and last
-  4 KiB, and only matches are hashed in full. Hard-link paths for one physical file count as one copy. WOF files
-  are listed for size reporting and counted separately as skipped in duplicate
-  searches. Windows Shell actions are disabled for WOF files.
-- Right-click a tree or result row, or press Shift+F10, for the classic
-  Windows Shell menu. **Show in Explorer** in the **More actions** menu opens
-  the containing folder or selects the file. Shell actions run with the
-  ordinary Explorer token.
-- Use the theme icon to change the window while keeping the current result.
 
 ## Verify
 
