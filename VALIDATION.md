@@ -12,9 +12,25 @@ script are unchanged from the base.
 | D4 Documentation | English README and draft v1.0.0 release notes are ready. The README reserves space for the demo. |
 | D5 Validation | All 76 Rust tests, formatting, and the release build passed. On the final build both readers returned the same five nodes with no errors or skips on the NTFS fixture. |
 
+## Release integration
+
+`release/1.0` and `m6/product-polishing` were merged on December 22, 2026,
+and the final app icon was added. These checks ran on the merged build
+without taking over the mouse, keyboard or window focus.
+
+| Check | Result |
+|---|---|
+| Rust tests | All 77 tests and formatting passed. |
+| DLL search | With copies of 76 system DLLs next to the executable, the window loaded none of them. Eight broken DLLs were ignored as well. |
+| Icon | The title bar and taskbar icons match the supplied PNG files pixel for pixel at 100% scaling. Windows renders the icon of the executable at 16 to 256 px. |
+
+The interactive UI checks were not repeated on the merged build.
+
 ## Remaining release checks
 
-- Check installation and first launch on clean Windows 10 and Windows 11
+- Confirm **Restart as administrator** and the UAC prompt by hand.
+- Repeat the interactive UI checks on the merged build.
+- Check extraction and first launch on clean Windows 10 and Windows 11
   systems after the release artifacts are available.
 - The directory picker was opened and cancelled. Selecting a different
   folder through the dialog and moving a live window between monitors

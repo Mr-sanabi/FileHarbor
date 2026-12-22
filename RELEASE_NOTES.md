@@ -14,6 +14,8 @@ Draft release notes. The release has not been published.
 - Native Windows context menus and Show in Explorer. Rename and Delete
   follow Windows permissions and confirmation behavior.
 - Light and dark themes, keyboard shortcuts and display scaling.
+- A portable archive with nothing to install. `FileHarbor.exe` loads system
+  libraries only from the Windows system folder.
 
 ## Compatibility and permissions
 
@@ -28,6 +30,8 @@ drive, or path to a file is reported before starting the scan.
 
 ## Known limitations
 
+- The executable has no digital signature, so Windows may warn about an
+  unknown publisher.
 - Live volumes may change while a scan is running. Look for partial-size
   markers and the status line before relying on totals.
 - WOF entries are displayed for size reporting and skipped by duplicate detection
