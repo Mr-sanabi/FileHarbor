@@ -32,7 +32,20 @@ pub(super) struct Table {
     tree_mode: Cell<bool>,
     spacer: Cell<Handle>,
     images: Cell<Handle>,
+    tip: Cell<TipState>,
 }
+
+/// The pointer over the list, and whether its row has already shown a tip.
+#[derive(Clone, Copy, Default)]
+struct TipState {
+    row: i32,
+    position: isize,
+    shown: bool,
+}
+
+/// How long the pointer rests on a name before its tip appears, in milliseconds.
+const TIP_DELAY: u32 = 1000;
+const TIP_TIMER: usize = 0x7469;
 
 #[repr(C)]
 struct CustomDraw {
@@ -78,6 +91,118 @@ extern "system" {
     fn SaveDC(dc: Handle) -> i32;
     fn RestoreDC(dc: Handle, id: i32) -> i32;
     fn IntersectClipRect(dc: Handle, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+}
+
+/// Shows the tip of a row once, after the pointer has rested on its name. Left alone, the list shows
+/// the tip of every further row at once.
+pub(super) unsafe extern "system" fn list_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    id: usize,
+    data: usize,
+) -> isize {
+    unsafe {
+        let app = &*(data as *const App);
+        let state = &app.table.tip;
+        let activate = |on: usize| {
+            let tips = send(window, LVM_FIRST + 78, 0, 0); // LVM_GETTOOLTIPS
+            if on == 0 {
+                send(tips, 0x041c, 0, 0); // TTM_POP
+            }
+            send(tips, 0x0401, on, 0); // TTM_ACTIVATE
+        };
+        match message {
+            // WM_MOUSEMOVE
+            0x0200 => {
+                let x = lparam as i16 as i32;
+                let y = (lparam >> 16) as i16 as i32;
+                // While a tip is up, LVM_HITTEST keeps answering with the row of that tip.
+                let top = send(window, LVM_FIRST + 39, 0, 0); // LVM_GETTOPINDEX
+                let mut area = Rect::default();
+                send(
+                    window,
+                    LVM_FIRST + 14,
+                    top as usize,
+                    &mut area as *mut Rect as isize,
+                ); // LVM_GETITEMRECT
+                let row = top as i32 + (y - area.top).div_euclid((area.bottom - area.top).max(1));
+                let name_width = send(window, LVM_FIRST + 29, 0, 0) as i32; // LVM_GETCOLUMNWIDTH
+                let on_name = x - area.left < name_width;
+                let old = state.get();
+                let same_row = old.row == row;
+                if !same_row || old.position != lparam {
+                    let shown = same_row && old.shown;
+                    state.set(TipState {
+                        row,
+                        position: lparam,
+                        shown,
+                    });
+                    if !shown {
+                        activate(0);
+                        if on_name {
+                            SetTimer(window, TIP_TIMER, TIP_DELAY, 0);
+                        } else {
+                            KillTimer(window, TIP_TIMER);
+                        }
+                    } else if !on_name || IsWindowVisible(send(window, LVM_FIRST + 78, 0, 0)) == 0 {
+                        activate(0);
+                    }
+                }
+            }
+            // WM_MOUSELEAVE, WM_MOUSEWHEEL and the button presses
+            0x02a3 | 0x020a | 0x0201 | 0x0204 => {
+                KillTimer(window, TIP_TIMER);
+                activate(0);
+                if message == 0x02a3 {
+                    state.set(TipState {
+                        row: -1,
+                        position: -1,
+                        shown: false,
+                    });
+                }
+            }
+            WM_TIMER if wparam == TIP_TIMER => {
+                KillTimer(window, TIP_TIMER);
+                let current = state.get();
+                state.set(TipState {
+                    shown: true,
+                    ..current
+                });
+                activate(1);
+                // The list asks for the tip again when the pointer comes back to the row.
+                DefSubclassProc(window, 0x02a3, 0, 0);
+                return DefSubclassProc(window, 0x0200, 0, current.position);
+            }
+            0x0082 => {
+                RemoveWindowSubclass(window, list_proc, id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(window, message, wparam, lparam)
+    }
+}
+
+/// Lets the pointer through the tip, which covers the next row, so that the list can hide it.
+pub(super) unsafe extern "system" fn tip_proc(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    id: usize,
+    _: usize,
+) -> isize {
+    unsafe {
+        match message {
+            0x0084 => return -1, // WM_NCHITTEST: HTTRANSPARENT
+            0x0082 => {
+                RemoveWindowSubclass(window, tip_proc, id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(window, message, wparam, lparam)
+    }
 }
 
 impl Drop for Table {
@@ -331,6 +456,7 @@ impl App {
 #[link(name = "user32")]
 extern "system" {
     fn GetScrollPos(window: Handle, bar: i32) -> i32;
+    fn IsWindowVisible(window: Handle) -> i32;
 }
 
 /// Where the parts of a tree name cell go, from the left edge of the cell.

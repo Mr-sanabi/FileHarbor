@@ -1363,6 +1363,17 @@ impl App {
             }
             send(controls.list, 0x2005, 1, 0);
             send(controls.list, LVM_FIRST + 54, 0, 0x14420);
+            // list_proc times the row tips, so the control shows them without a delay of its own.
+            let tips = send(controls.list, LVM_FIRST + 78, 0, 0); // LVM_GETTOOLTIPS
+            send(tips, 0x0403, 3, 0); // TTM_SETDELAYTIME, TTDT_INITIAL
+            send(tips, 0x0401, 0, 0); // TTM_ACTIVATE
+            SetWindowSubclass(tips, tree_table::tip_proc, 1, 0);
+            SetWindowSubclass(
+                controls.list,
+                tree_table::list_proc,
+                1,
+                self as *const App as usize,
+            );
             self.row_height();
             self.update_columns();
             let header = send(controls.list, LVM_FIRST + 31, 0, 0);
