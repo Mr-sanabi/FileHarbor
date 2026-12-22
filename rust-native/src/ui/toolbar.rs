@@ -124,6 +124,7 @@ impl App {
         }
         AppendMenuW(menu, MENU_DISABLED, 0, wide("Drives").as_ptr());
         let mask = GetLogicalDrives();
+        let mut any_local = false;
         let mut available = 0;
         for index in 0..26 {
             let bit = 1 << index;
@@ -132,6 +133,14 @@ impl App {
             }
             let root = drive_path(index);
             if matches!(GetDriveTypeW(wide(&root).as_ptr()), 2 | 3) {
+                any_local = true;
+                if let Ok(info) = super::compatibility::volume_info(&wide(&root)) {
+                    if info.unsupported() {
+                        let label = wide(&format!("{root} ({}, unsupported)", info.file_system));
+                        AppendMenuW(menu, MENU_DISABLED, index + 1, label.as_ptr());
+                        continue;
+                    }
+                }
                 available |= bit;
                 let flags = if current_drive == Some(b'A' + index as u8) {
                     MENU_CHECKED
@@ -141,7 +150,7 @@ impl App {
                 AppendMenuW(menu, flags, index + 1, wide(&root).as_ptr());
             }
         }
-        if available == 0 {
+        if !any_local {
             AppendMenuW(menu, MENU_DISABLED, 0, wide("No local drives").as_ptr());
         }
         AppendMenuW(menu, MENU_SEPARATOR, 0, ptr::null());
