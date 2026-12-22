@@ -11,6 +11,12 @@ if (!$PSBoundParameters.ContainsKey('TargetDirectory')) {
 $cargo = Get-Command cargo -CommandType Application -ErrorAction Stop
 $manifest = Join-Path $PSScriptRoot 'rust-native\Cargo.toml'
 $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDirectory)
-& $cargo.Source build --release --locked --manifest-path $manifest --target-dir $target
+# Cargo reads rust-native/.cargo/config.toml only from inside that folder.
+Push-Location (Split-Path $manifest)
+try {
+    & $cargo.Source build --release --locked --target-dir $target
+} finally {
+    Pop-Location
+}
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Output (Join-Path $target 'release\fileharbor-native-rust.exe')

@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod benchmark;
+mod dll_search;
 mod scan;
 mod search;
 mod shell;
@@ -170,23 +171,25 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
-    let result = arguments().and_then(|options| {
-        if let (Some(root), Some(output)) = (&options.root, &options.output) {
-            return export(root, output, options.reader);
-        }
-        let benchmark = benchmark::Events::from_environment();
-        if benchmark.is_some() && options.root.is_none() {
-            return Err("Benchmark requires a scan root".into());
-        }
-        ui::run(options.root, options.reader, benchmark.clone()).map_err(|error| {
-            if let Some(benchmark) = benchmark {
-                let _ = benchmark.failure(&error);
-            } else {
-                ui::show_error(&error);
+    let result = dll_search::restrict()
+        .and_then(|()| arguments())
+        .and_then(|options| {
+            if let (Some(root), Some(output)) = (&options.root, &options.output) {
+                return export(root, output, options.reader);
             }
-            error
-        })
-    });
+            let benchmark = benchmark::Events::from_environment();
+            if benchmark.is_some() && options.root.is_none() {
+                return Err("Benchmark requires a scan root".into());
+            }
+            ui::run(options.root, options.reader, benchmark.clone()).map_err(|error| {
+                if let Some(benchmark) = benchmark {
+                    let _ = benchmark.failure(&error);
+                } else {
+                    ui::show_error(&error);
+                }
+                error
+            })
+        });
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

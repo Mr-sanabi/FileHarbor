@@ -6,9 +6,10 @@ sizes, file and folder counts, and each directory's share of its parent.
 
 ## Build and run
 
-Use 64-bit Windows 10 or 11, Rust 1.85 or newer, and a Windows linker for your
-Rust toolchain. The MSVC toolchain uses the Visual Studio C++ Build Tools and
-Windows SDK. Run from the repository root:
+Use 64-bit Windows 10 or 11 and Rust 1.85 or newer. Releases are built with
+`x86_64-pc-windows-gnu`, which needs nothing else: it links with the LLD in
+the toolchain. The MSVC toolchain also needs the Visual Studio C++ Build Tools
+and the Windows SDK. Run from the repository root:
 
 ```powershell
 .\build.ps1
@@ -56,9 +57,14 @@ when the operation ends.
 ## Verify
 
 ```powershell
-cargo test --locked --manifest-path .\rust-native\Cargo.toml
-cargo fmt --check --manifest-path .\rust-native\Cargo.toml
+cd rust-native
+cargo test --locked
+cargo fmt --check
 ```
+
+Run Cargo inside `rust-native`. Its `.cargo/config.toml` selects the linker
+that keeps Windows from loading DLLs out of the folder of the executable, and
+a release build elsewhere stops with an error.
 
 For live release benchmarks, use an elevated PowerShell:
 

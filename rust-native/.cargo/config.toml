@@ -1,0 +1,9 @@
+# GNU ld ignores the load configuration in src/dll_search.rs, so link with the LLD that comes
+# with Rust. rustc runs it directly: the bundled GCC driver has no -fuse-ld.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+rustflags = ["-Clinker-flavor=ld.lld"]
+
+# No Visual C++ runtime to install.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Ctarget-feature=+crt-static"]
