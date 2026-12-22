@@ -45,6 +45,8 @@ const WS_TABSTOP: u32 = 0x00010000;
 const WS_CLIPSIBLINGS: u32 = 0x04000000;
 const WS_CLIPCHILDREN: u32 = 0x02000000;
 const LVM_FIRST: u32 = 0x1000;
+/// The icon group that build.rs puts into the executable.
+const APP_ICON: *const u16 = 1 as *const u16;
 const ID_LOCATION: usize = 101;
 const ID_SCAN: usize = 102;
 const ID_PATH: usize = 104;
@@ -271,6 +273,16 @@ unsafe extern "system" {
     fn ShowWindow(window: Handle, command: i32) -> i32;
     fn UpdateWindow(window: Handle) -> i32;
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
+    fn LoadIconW(instance: Handle, name: *const u16) -> Handle;
+    fn LoadImageW(
+        instance: Handle,
+        name: *const u16,
+        kind: u32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> Handle;
+    fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32;
     fn MoveWindow(window: Handle, x: i32, y: i32, width: i32, height: i32, repaint: i32) -> i32;
     fn BeginDeferWindowPos(count: i32) -> Handle;
     fn DeferWindowPos(
@@ -1580,12 +1592,21 @@ impl App {
         }
     }
 
-    /// The app icon: the accent frame with three bars, drawn for the current DPI.
+    /// Loads the title bar and taskbar icons in the sizes of the current DPI.
     unsafe fn update_icon(&self) {
         unsafe {
             let window = self.window.get();
-            for (kind, size) in [(0, self.px(16)), (1, self.px(32))] {
-                let icon = paint::app_icon(size, theme::DARK.accent);
+            let dpi = self.px(96) as u32;
+            // ICON_SMALL with SM_CXSMICON and SM_CYSMICON, ICON_BIG with SM_CXICON and SM_CYICON.
+            for (kind, width, height) in [(0, 49, 50), (1, 11, 12)] {
+                let icon = LoadImageW(
+                    self.instance,
+                    APP_ICON,
+                    1, // IMAGE_ICON
+                    GetSystemMetricsForDpi(width, dpi),
+                    GetSystemMetricsForDpi(height, dpi),
+                    0,
+                );
                 if icon != 0 {
                     let old = send(window, 0x0080, kind, icon); // WM_SETICON
                     if old != 0 {
@@ -3126,7 +3147,7 @@ pub fn run(root: Option<PathBuf>, reader: Reader, benchmark: Option<Events>) -> 
             class_extra: 0,
             window_extra: 0,
             instance,
-            icon: 0,
+            icon: LoadIconW(instance, APP_ICON),
             cursor: LoadCursorW(0, 32512 as *const u16),
             background: 16,
             menu: ptr::null(),

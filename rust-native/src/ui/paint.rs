@@ -134,8 +134,6 @@ pub(super) static SEARCH: &Mask = mask!("search");
 pub(super) static STOP: &Mask = mask!("stop");
 pub(super) static WARNING: &Mask = mask!("warning");
 pub(super) static CLOSE: &Mask = mask!("close");
-pub(super) static APP_FRAME: &Mask = mask!("app-frame");
-pub(super) static APP_BARS: &Mask = mask!("app-bars");
 
 #[repr(C)]
 struct BitmapInfo {
@@ -183,21 +181,6 @@ unsafe extern "system" {
     fn SaveDC(dc: Handle) -> i32;
     fn RestoreDC(dc: Handle, id: i32) -> i32;
     fn IntersectClipRect(dc: Handle, left: i32, top: i32, right: i32, bottom: i32) -> i32;
-    fn CreateBitmap(width: i32, height: i32, planes: u32, bits: u32, data: *const u8) -> Handle;
-}
-
-#[repr(C)]
-struct IconInfo {
-    icon: i32,
-    x: u32,
-    y: u32,
-    mask: Handle,
-    color: Handle,
-}
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn CreateIconIndirect(info: *const IconInfo) -> Handle;
 }
 
 #[link(name = "msimg32")]
@@ -364,47 +347,6 @@ pub(super) unsafe fn icon(dc: Handle, x: i32, y: i32, size: i32, mask: &Mask, co
             DeleteObject(bitmap);
         }
         DeleteDC(memory);
-    }
-}
-
-/// The app icon: the frame and bars of the design in one colour.
-pub(super) unsafe fn app_icon(size: i32, color: u32) -> Handle {
-    let size = size.clamp(16, 96);
-    let frame = resample(APP_FRAME, size as usize);
-    let bars = resample(APP_BARS, size as usize);
-    let side = (frame.len() as f64).sqrt() as i32;
-    let (red, green, blue) = (color & 255, color >> 8 & 255, color >> 16 & 255);
-    unsafe {
-        let info = BitmapInfo {
-            size: 40,
-            width: side,
-            height: -side,
-            planes: 1,
-            bits: 32,
-            rest: [0; 6],
-        };
-        let mut bits: *mut u32 = std::ptr::null_mut();
-        let color_bitmap = CreateDIBSection(0, &info, 0, &mut bits, 0, 0);
-        if color_bitmap == 0 || bits.is_null() {
-            return 0;
-        }
-        let pixels = std::slice::from_raw_parts_mut(bits, frame.len());
-        for (index, pixel) in pixels.iter_mut().enumerate() {
-            let alpha = u32::from(frame[index].max(bars[index]));
-            *pixel = alpha << 24 | red << 16 | green << 8 | blue;
-        }
-        let mask_bits = vec![0u8; (side as usize).div_ceil(16) * 2 * side as usize];
-        let mask = CreateBitmap(side, side, 1, 1, mask_bits.as_ptr());
-        let icon = CreateIconIndirect(&IconInfo {
-            icon: 1,
-            x: 0,
-            y: 0,
-            mask,
-            color: color_bitmap,
-        });
-        DeleteObject(mask);
-        DeleteObject(color_bitmap);
-        icon
     }
 }
 

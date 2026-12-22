@@ -32,7 +32,7 @@ pub(super) unsafe fn register(instance: Handle) -> bool {
         class_extra: 0,
         window_extra: 0,
         instance,
-        icon: 0,
+        icon: unsafe { super::LoadIconW(instance, super::APP_ICON) },
         cursor: unsafe { LoadCursorW(0, 32512 as *const u16) },
         background: 16,
         menu: ptr::null(),

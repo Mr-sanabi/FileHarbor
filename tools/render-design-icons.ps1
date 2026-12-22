@@ -24,9 +24,7 @@ $icons = @(
     @('search', 16, @('stroke:1.4', 'circle', '7 7 4.5'), @('stroke:1.4', 'path', 'M10.5 10.5l3.5 3.5')),
     @('stop', 12, @('fill', 'rect', '2 2 8 8 1')),
     @('warning', 16, @('stroke:1.3', 'path', 'M8 1.8l6.5 11.7h-13z'), @('stroke:1.4', 'path', 'M8 6v3.6M8 11v.9')),
-    @('close', 12, @('stroke:1.4', 'path', 'M2.5 2.5l7 7M9.5 2.5l-7 7')),
-    @('app-frame', 16, @('stroke:1', 'rect', '1.5 2.5 13 11 2')),
-    @('app-bars', 16, @('fill', 'path', 'M4 9h2v3h-2zM7 6h2v6h-2zM10 7.5h2v4.5h-2z'))
+    @('close', 12, @('stroke:1.4', 'path', 'M2.5 2.5l7 7M9.5 2.5l-7 7'))
 )
 foreach ($icon in $icons) {
     $name, $box = $icon[0], $icon[1]

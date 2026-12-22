@@ -4,8 +4,8 @@
 use std::path::Path;
 use std::{env, fs};
 
-const MANIFEST: &str = "assets/app/FileHarbor.manifest";
-const ICON: &str = "assets/app/FileHarbor.ico";
+const MANIFEST: &str = "FileHarbor.manifest";
+const ICON: &str = "assets/icon/fileharbor.ico";
 
 fn main() {
     for file in ["build.rs", MANIFEST, ICON] {
