@@ -36,8 +36,8 @@ def run(executable, root, stop_delay, cancel):
         def click():
             ui.checked(ui.post(window, 0x111, 102, scan))
 
-        def label(value):
-            ui.wait(lambda: ui.text(scan) == value, value, 90)
+        def label(*values):
+            ui.wait(lambda: ui.text(scan) in values, "/".join(values), 90)
 
         def rows():
             count = C.c_size_t()
@@ -45,7 +45,7 @@ def run(executable, root, stop_delay, cancel):
             return count.value
 
         click()
-        label("Refresh")
+        label("Refresh", "Rescan")
         initial_rows = rows()
         assert initial_rows > 0, ui.text(status)
         initial = ui.measure(handle, app.pid)
@@ -58,7 +58,7 @@ def run(executable, root, stop_delay, cancel):
             assert ui.text(scan) == "Stop", ui.text(status)
             stopped_at = monotonic()
             click()
-        label("Refresh")
+        label("Refresh", "Rescan")
         finished = monotonic()
         message = ui.text(status)
         assert ("Stopped" if cancel else " files") in message, message
