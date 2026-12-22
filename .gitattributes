@@ -15,3 +15,7 @@ Cargo.lock text eol=lf
 *.ps1 text eol=crlf
 .gitignore text eol=lf
 .gitattributes text eol=lf
+*.manifest text eol=lf
+*.ico binary
+*.alpha binary
+*.ttf binary
