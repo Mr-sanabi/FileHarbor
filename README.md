@@ -8,7 +8,9 @@ items through Windows Explorer.
 **[Download FileHarbor 1.0.0 for Windows x64](https://github.com/Mr-sanabi/FileHarbor/releases/download/v1.0.0/FileHarbor-1.0.0-windows-x64.zip)**
 · [Release page and SHA-256](https://github.com/Mr-sanabi/FileHarbor/releases/tag/v1.0.0)
 
-![Scanning a folder, expanding the tree and finding duplicates in FileHarbor](docs/demo.gif)
+[![FileHarbor scans a drive, sorts the tree, expands folders and opens its menus](docs/demo.gif)](docs/demo.mp4)
+
+[Watch the demo as a video](docs/demo.mp4)
 
 ## Requirements
 
