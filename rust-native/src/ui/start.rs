@@ -688,18 +688,20 @@ impl App {
                         0x0826,
                     );
                 }
-                let link = wide("Scan ›");
-                paint::text(
-                    dc,
-                    &link[..link.len() - 1],
-                    &Rect {
-                        left: row.right - px(14 + 70),
-                        right: row.right - px(14),
-                        ..*row
-                    },
-                    colors.link,
-                    0x0826,
-                );
+                if !drive.unsupported {
+                    let link = wide("Scan ›");
+                    paint::text(
+                        dc,
+                        &link[..link.len() - 1],
+                        &Rect {
+                            left: row.right - px(14 + 70),
+                            right: row.right - px(14),
+                            ..*row
+                        },
+                        colors.link,
+                        0x0826,
+                    );
+                }
             });
         }
     }
