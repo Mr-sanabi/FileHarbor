@@ -38,6 +38,17 @@ reading where the volume supports it. Reader errors appear in the status
 line. **Stop** cancels the current operation, and the elapsed timer freezes
 when the operation ends.
 
+## Package a release
+
+```powershell
+.\tools\package-release.ps1
+```
+
+It needs a clean working tree and Rust 1.92.0 for `x86_64-pc-windows-gnu`. It
+writes the archive and its SHA-256 to `dist\`. The same commit gives the same
+archive on every run. `THIRD-PARTY-NOTICES.txt` lists what this toolchain
+links into the executable, so update both together.
+
 ## Explore results
 
 - Click a column header to sort. Use the expansion control or the arrow

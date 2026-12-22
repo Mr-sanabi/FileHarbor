@@ -18,6 +18,9 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
     } else if !set("RUSTC_LINKER").contains("lld") {
         panic!("Run Cargo inside rust-native, so that it reads .cargo/config.toml");
+    } else {
+        // The same sources give the same file.
+        println!("cargo:rustc-link-arg-bins=--no-insert-timestamp");
     }
     let resources = Path::new(&set("OUT_DIR")).join("FileHarbor.res");
     fs::write(&resources, compile()).expect("a writable OUT_DIR");
