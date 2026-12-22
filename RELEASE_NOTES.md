@@ -16,6 +16,8 @@ Draft release notes. The release has not been published.
 - Light and dark themes, keyboard shortcuts and display scaling.
 - A portable archive with nothing to install. `FileHarbor.exe` loads system
   libraries only from the Windows system folder.
+- Open source under the [MIT License](LICENSE). Third-party licenses are in
+  [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 ## Compatibility and permissions
 

@@ -73,6 +73,16 @@ For command-line diagnostics, IOCTL is the default reader.
 .\rust-native\target\release\FileHarbor.exe --mft-reader ioctl --scan-root D:\
 ```
 
+## License
+
+FileHarbor is released under the [MIT License](LICENSE).
+
+`FileHarbor.exe` also contains the Selawik font and runtime libraries under
+their own licenses, listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+The Geist and Ioskeley Mono fonts and the Lucide icons in
+`rust-native/assets` are not part of the executable. Each keeps the license
+in its folder.
+
 ## Package a release
 
 ```powershell
@@ -82,7 +92,8 @@ For command-line diagnostics, IOCTL is the default reader.
 It needs a clean working tree and Rust 1.92.0 for `x86_64-pc-windows-gnu`. It
 writes the archive and its SHA-256 to `dist\`. The same commit gives the same
 archive on every run. `THIRD-PARTY-NOTICES.txt` lists what this toolchain
-links into the executable, so update both together.
+links into the executable, so update both together. The archive contains
+`FileHarbor.exe`, `README.txt`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`.
 
 ## Verify
 

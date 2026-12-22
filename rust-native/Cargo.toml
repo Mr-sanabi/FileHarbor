@@ -1,6 +1,9 @@
 [package]
 name = "fileharbor-native-rust"
 version = "1.0.0"
+description = "A native Windows disk-space analyzer for NTFS drives"
+license = "MIT"
+repository = "https://github.com/Mr-sanabi/FileHarbor"
 edition = "2021"
 rust-version = "1.85"
 publish = false

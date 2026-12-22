@@ -14,4 +14,5 @@ This build has no digital signature. Windows may warn about an unknown
 publisher when you start it. Compare the SHA-256 of the archive with the one
 published next to the download.
 
+FileHarbor is free, open source software under the MIT License: LICENSE
 Licenses of third-party components: THIRD-PARTY-NOTICES.txt

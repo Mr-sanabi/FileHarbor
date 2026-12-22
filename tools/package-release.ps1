@@ -60,6 +60,7 @@ $name = "FileHarbor-$version"
 $files = [ordered]@{
     'FileHarbor.exe'          = [IO.File]::ReadAllBytes($executable)
     'README.txt'              = $utf8.GetBytes((& $text (Join-Path $PSScriptRoot 'release\README.txt')).Replace('@VERSION@', $version))
+    'LICENSE'                 = $utf8.GetBytes((& $text (Join-Path $root 'LICENSE')))
     'THIRD-PARTY-NOTICES.txt' = $utf8.GetBytes((& $text (Join-Path $root 'THIRD-PARTY-NOTICES.txt')))
 }
 $committed = [DateTimeOffset]::FromUnixTimeSeconds([long](& git -C $root log -1 --format=%ct))
